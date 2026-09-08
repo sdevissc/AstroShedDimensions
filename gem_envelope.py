@@ -1,6 +1,7 @@
 """
 AstroShed — Minimum Size Estimator
-Computes the minimum observatory shed dimensions for a GEM telescope.
+Computes the minimum observatory shed dimensions for one or more
+GEM telescopes sharing the same shed.
 
 Requirements:
     pip install pyvistaqt PyQt5 pyvista numpy matplotlib
@@ -16,6 +17,22 @@ Horizon file format (simple text, one point per line):
     ...
     355     18
     (azimuth 0=N, 90=E, 180=S, 270=W)
+
+Multi-telescope model:
+    Each telescope has its own mount/tube dimensions, its own current
+    pose (for the 3D preview), and its own pier position, given in the
+    shed's own (u,v) frame — i.e. relative to the shed, not to true
+    compass directions. That position is rotated into true-compass
+    world coordinates using the shed's wall-angle before any geometry
+    or sweep is computed, so telescopes stay put relative to the shed
+    walls even if you change the shed's compass orientation.
+    Latitude, horizon profile, safety margin and sweep resolution are
+    shared site-wide (one real sky, one real site) and live in the
+    "shed" parameter set rather than per telescope.
+    Collision between telescopes is not computed numerically — each
+    telescope's swept envelope and current pose are drawn in a distinct
+    colour in the 3D view so overlaps are easy to spot visually, which
+    is far easier to interpret than raw point-to-point distances.
 """
 
 import sys
@@ -41,29 +58,47 @@ from matplotlib.figure import Figure
 # ─────────────────────────────────────────────────────────────────
 # Default parameters
 # ─────────────────────────────────────────────────────────────────
-DEFAULTS = dict(
+# Shed-level: shared by the whole site / building, not per telescope.
+SHED_DEFAULTS = dict(
     lat_deg        = 46.2,
+    alt_min        = 20,
+    margin         = 200,
+    ha_steps       = 48,
+    dec_steps      = 32,
+    wall_n         = 0,
+    wall_s         = 0,
+    wall_e         = 0,
+    wall_w         = 0,
+    wall_angle_deg = 0,
+)
+
+# Per-telescope: each telescope instance gets its own copy of these.
+# pier_u / pier_v are the pier position in the shed's own (u,v) frame
+# (millimetres), NOT true compass coordinates.
+TELESCOPE_DEFAULTS = dict(
+    pier_u         = 0,
+    pier_v         = 0,
     pier_h         = 1000,
     meridian_limit = 45,
-    pa_len       = 280,
-    dec_arm      = 350,
-    cw_shaft     = 495,
-    cw_diam      = 250,
-    cw_pos       = 65,
-    tube_len     = 2000,
-    tube_diam    = 560,
-    balance      = 1333,
-    alt_min      = 20,
-    margin       = 200,
-    ha_steps     = 48,
-    dec_steps    = 32,
-    pose_ha_deg  = -30,
-    pose_dec_deg = 46,
-    wall_n       = 0,
-    wall_s       = 0,
-    wall_e       = 0,
-    wall_w       = 0,
+    pa_len         = 280,
+    dec_arm        = 350,
+    cw_shaft       = 495,
+    cw_diam        = 250,
+    cw_pos         = 65,
+    tube_len       = 2000,
+    tube_diam      = 560,
+    balance        = 1333,
+    pose_ha_deg    = -30,
+    pose_dec_deg   = 46,
 )
+
+# Distinct colours cycled across telescopes, used for both the swept
+# envelope point cloud and the tube/counterweight in the 3D view, so
+# two telescopes' geometry is easy to tell apart (and spot overlaps in).
+TELESCOPE_COLORS = [
+    '#44aaee', '#ee6644', '#66ee88', '#dd66ee',
+    '#eecc44', '#66ddee', '#ee4488', '#aaee44',
+]
 
 # ─────────────────────────────────────────────────────────────────
 # Horizon profile
@@ -73,6 +108,7 @@ class HorizonProfile:
     Piecewise-linear horizon: alt_min as function of azimuth.
     Azimuth: 0=N, 90=E, 180=S, 270=W (degrees).
     Falls back to a flat horizon at alt_min if no file is loaded.
+    Shared site-wide across all telescopes.
     """
     def __init__(self, flat_alt=20.):
         self.flat_alt = flat_alt
@@ -140,6 +176,24 @@ def rodrigues(v, k, a):
     c, s = np.cos(a), np.sin(a)
     return v*c + np.cross(k,v)*s + k*np.dot(k,v)*(1-c)
 
+def to_local_xy(x, y, wall_angle_deg):
+    """Rotate world (East,North) coords into the shed's wall-aligned (u,v)
+    frame, where the shed rectangle is rotated wall_angle_deg clockwise
+    (compass sense) from true North/East. Vectorized over arrays or scalars."""
+    a = np.radians(wall_angle_deg)
+    c, s = np.cos(a), np.sin(a)
+    u =  x*c + y*s
+    v = -x*s + y*c
+    return u, v
+
+def to_world_xy(u, v, wall_angle_deg):
+    """Inverse of to_local_xy: shed-local (u,v) -> world (East,North)."""
+    a = np.radians(wall_angle_deg)
+    c, s = np.cos(a), np.sin(a)
+    x = u*c - v*s
+    y = u*s + v*c
+    return x, y
+
 def get_frame(lat, ha, dec):
     # World: X=East, Y=North, Z=Up
     # HA convention: 0=South(meridian/CW-down), 90=West, 180=North(CW-up), 270=East
@@ -151,23 +205,25 @@ def get_frame(lat, ha, dec):
     rAxis  = norm(np.cross(tAxis, dAxis))
     return pAxis, dAxis, tAxis, rAxis
 
-def junction_w(lat, pa, mh):
+def junction_w(lat, pa, mh, pier_xy=(0.,0.)):
+    """pier_xy: (x_east, y_north) world position of the pier's base,
+    already converted from the shed-local (u,v) frame by the caller."""
     p = norm([0., np.cos(lat), np.sin(lat)])
-    return np.array([0.,0.,float(mh)]) + p*pa
+    return np.array([float(pier_xy[0]), float(pier_xy[1]), float(mh)]) + p*pa
 
-def tube_center_w(lat, pa, da, ha, dec, mh, td):
+def tube_center_w(lat, pa, da, ha, dec, mh, td, pier_xy=(0.,0.)):
     _, dAxis,_,_ = get_frame(lat, ha, dec)
-    J = junction_w(lat, pa, mh)
+    J = junction_w(lat, pa, mh, pier_xy)
     return J + dAxis*da + dAxis*(td/2.)
 
-def tube_pt_w(tx, ry, rz, lat, pa, da, ha, dec, mh, td):
+def tube_pt_w(tx, ry, rz, lat, pa, da, ha, dec, mh, td, pier_xy=(0.,0.)):
     _, dAxis, tAxis, rAxis = get_frame(lat, ha, dec)
-    C = tube_center_w(lat, pa, da, ha, dec, mh, td)
+    C = tube_center_w(lat, pa, da, ha, dec, mh, td, pier_xy)
     return C + tAxis*tx + dAxis*ry + rAxis*rz
 
-def dec_pt_w(offset, lat, pa, ha, mh):
+def dec_pt_w(offset, lat, pa, ha, mh, pier_xy=(0.,0.)):
     _, dAxis,_,_ = get_frame(lat, ha, 0.)
-    return junction_w(lat, pa, mh) + dAxis*offset
+    return junction_w(lat, pa, mh, pier_xy) + dAxis*offset
 
 def compute_altitude(ha_deg, dec_deg, lat_deg):
     ha  = np.radians(ha_deg)
@@ -182,7 +238,7 @@ def compute_azimuth(ha_deg, dec_deg, lat_deg):
     lat = np.radians(lat_deg)
     alt_rad = np.arcsin(np.clip(
         np.sin(lat)*np.sin(dec)+np.cos(lat)*np.cos(dec)*np.cos(ha),-1.,1.))
-    sin_az = -np.sin(ha)*np.cos(dec)
+    sin_az = -np.sin(ha)*np.cos(dec)*np.cos(lat)
     cos_az = np.sin(dec) - np.sin(lat)*np.sin(alt_rad)
     return np.degrees(np.arctan2(sin_az, cos_az)) % 360.
 
@@ -215,35 +271,47 @@ def make_cylinder(A, B, r, res=16):
                        radius=float(r), height=float(l),
                        resolution=res, capping=True)
 
-def build_mount_meshes(p):
+def build_mount_meshes(p, pier_xy=(0.,0.), color=None):
+    """p must contain the telescope's own params plus 'lat_deg' (merged
+    in from the shed parameters by the caller). pier_xy is the pier's
+    world (East,North) position. color, if given, tints the tube and
+    counterweight so this telescope is visually distinguishable."""
     lat = np.radians(float(p['lat_deg']))
     mh  = float(p['pier_h']);  pa = float(p['pa_len']); da = float(p['dec_arm'])
     sl  = float(p['cw_shaft']); cd = float(p['cw_diam']); cp = float(p['cw_pos'])/100.
     tl  = float(p['tube_len']); td = float(p['tube_diam']); bal = float(p['balance'])
     ha  = np.radians(float(p['pose_ha_deg']))
     dec = np.radians(float(p['pose_dec_deg']))
+    px, py = float(pier_xy[0]), float(pier_xy[1])
 
-    J   = junction_w(lat, pa, mh)
+    J   = junction_w(lat, pa, mh, pier_xy)
     _,dA,tA,_  = get_frame(lat, ha, dec)
     _,dA0,_,_  = get_frame(lat, ha, 0.)
     dec_tip = J + dA*da
     C       = dec_tip + dA*(td/2.)
     tF = C + tA*bal;  tR = C - tA*(tl-bal)
-    cP = dec_pt_w(-sl, lat, pa, ha, mh)
-    cwC= dec_pt_w(-sl*cp, lat, pa, ha, mh)
+    cP = dec_pt_w(-sl, lat, pa, ha, mh, pier_xy)
+    cwC= dec_pt_w(-sl*cp, lat, pa, ha, mh, pier_xy)
+
+    tube_color = color if color else '#44aaee'
+    cw_color   = color if color else '#ddbb33'
 
     return [
-        (make_cylinder([0,0,0],[0,0,mh], 55,20), '#888888', 1.0),
-        (make_cylinder([0,0,mh], J,      48,16), '#dd7722', 1.0),
+        (make_cylinder([px,py,0],[px,py,mh], 55,20), '#888888', 1.0),
+        (make_cylinder([px,py,mh], J,        48,16), '#dd7722', 1.0),
         (make_cylinder(J, dec_tip,       28,14), '#4488dd', 1.0),
         (make_cylinder(J, cP,            28,14), '#4488dd', 1.0),
-        (make_cylinder(tR, tF,  td/2.,   32),    '#44aaee', 0.82),
+        (make_cylinder(tR, tF,  td/2.,   32),    tube_color, 0.82),
         (pv.Cylinder(center=cwC, direction=-dA0,
                      radius=cd/2., height=cd*0.32,
-                     resolution=24, capping=True),  '#ddbb33', 1.0),
+                     resolution=24, capping=True),  cw_color, 1.0),
     ]
 
-def build_envelope(p, horizon):
+def build_envelope(p, horizon, pier_xy=(0.,0.)):
+    """Sweeps HA x Dec for ONE telescope and returns its point cloud and
+    pose list, in true-compass world coordinates. p must contain the
+    telescope's own params plus 'lat_deg', 'ha_steps', 'dec_steps'
+    (merged in from the shed parameters by the caller)."""
     lat_deg = float(p['lat_deg'])
     lat = np.radians(lat_deg)
     mh  = float(p['pier_h']);  pa = float(p['pa_len']); da = float(p['dec_arm'])
@@ -269,8 +337,6 @@ def build_envelope(p, horizon):
     ha_special = [0., np.pi/2, -np.pi/2, np.pi, -np.pi]
     ha_all = sorted(set([round(h,6) for h in ha_uniform+ha_special]))
 
-    LONG    = 20000.   # extended tube length for wall intersection (20 m)
-    N_RIM   = 36       # points around rim for wall intersection ellipse
     cloud   = []
     poses   = []       # (C, tAxis, rAxis, r) per valid pose for wall computation
 
@@ -281,7 +347,7 @@ def build_envelope(p, horizon):
             if not cw_up_ok(ha, float(p.get('meridian_limit', 45))):
                 continue
             _, dAxis, tAxis, rAxis = get_frame(lat, ha, dec)
-            J = junction_w(lat, pa, mh)
+            J = junction_w(lat, pa, mh, pier_xy)
             C = J + dAxis*da + dAxis*(td/2.)
             for tx, ry, rz in spts:
                 w = C + tAxis*tx + dAxis*ry + rAxis*rz
@@ -292,65 +358,114 @@ def build_envelope(p, horizon):
     cloud_arr = np.array(cloud, dtype=float) if cloud else np.zeros((0,3))
     return cloud_arr, poses
 
-def compute_shed(cloud, margin, poses=None, wall_offsets=None):
+def compute_shed(cloud, margin, poses=None, wall_offsets=None, wall_angle_deg=0.0):
+    """
+    cloud/poses may be the concatenation of several telescopes' envelopes,
+    so the returned box is the minimum shed that fits ALL of them.
+
+    wall_angle_deg: orientation of the shed's rectangular footprint relative
+    to true North/East (compass, clockwise-positive). 0 = walls run exactly
+    N-S/E-W as before. The mount geometry itself (built in true-compass
+    world coordinates by build_envelope) is unaffected — only the shed
+    footprint/walls are rotated relative to it, since a real polar axis
+    must keep pointing at the true pole regardless of how the shed is built.
+    """
     if len(cloud)==0: return None
-    m  = float(margin)
-    ex = cloud[:,0].max(); wx = cloud[:,0].min()
-    ny = cloud[:,1].max(); sy = cloud[:,1].min()
+    m   = float(margin)
+    ang = float(wall_angle_deg)
+
+    # Project the point cloud into the wall-aligned (u,v) frame
+    u, v = to_local_xy(cloud[:,0], cloud[:,1], ang)
+    eu = u.max(); wu = u.min()
+    nv = v.max(); sv = v.min()
 
     # Apply per-wall offsets (positive = move wall outward from pier centre)
     wo = wall_offsets or {}
-    ex_w = ex + m + float(wo.get('wall_e', 0))
-    wx_w = wx - m - float(wo.get('wall_w', 0))
-    ny_w = ny + m + float(wo.get('wall_n', 0))
-    sy_w = sy - m - float(wo.get('wall_s', 0))
+    eu_w = eu + m + float(wo.get('wall_e', 0))
+    wu_w = wu - m - float(wo.get('wall_w', 0))
+    nv_w = nv + m + float(wo.get('wall_n', 0))
+    sv_w = sv - m - float(wo.get('wall_s', 0))
 
     # Wall height: extend each pose tube to 20 m, intersect with wall planes,
     # record the minimum Z of each ellipse intersection.
     # Wall height = minimum across all poses (most constraining intersection).
-    LONG  = 20000.
+    # While scanning, also track the exact 3D point that produces this
+    # minimum, so the UI can mark it (e.g. with a red dot) for the user.
     N_ELL = 72
     phi     = np.linspace(0, 2*np.pi, N_ELL, endpoint=False)
     cos_phi = np.cos(phi); sin_phi = np.sin(phi)
-    walls   = [(0, ex_w), (0, wx_w), (1, ny_w), (1, sy_w)]
+    walls   = [('E', 0, eu_w), ('W', 0, wu_w), ('N', 1, nv_w), ('S', 1, sv_w)]
 
-    wall_h = None
+    wall_h        = None
+    crit_point_uv = None   # (u, v) of the limiting point, wall-local frame
+    crit_wall     = None   # 'N'/'S'/'E'/'W'
     if poses:
         for C, tAxis, rAxis, r in poses:
             dAxis2 = np.cross(tAxis, rAxis)
-            for axis, wall_val in walls:
-                ta = tAxis[axis]
+            # Rotate the pose's center and axes into the wall-local (u,v,z) frame
+            Cu,  Cv  = to_local_xy(C[0],      C[1],      ang)
+            tu,  tv  = to_local_xy(tAxis[0],  tAxis[1],  ang)
+            ru,  rv  = to_local_xy(rAxis[0],  rAxis[1],  ang)
+            du,  dv  = to_local_xy(dAxis2[0], dAxis2[1], ang)
+            C_l = (Cu, Cv, C[2])
+            t_l = (tu, tv, tAxis[2])
+            r_l = (ru, rv, rAxis[2])
+            d_l = (du, dv, dAxis2[2])
+            for wname, axis, wall_val in walls:
+                ta = t_l[axis]
                 if abs(ta) < 1e-9:
                     continue
-                rim    = r * (rAxis[axis]*cos_phi + dAxis2[axis]*sin_phi)
-                t_vals = (wall_val - C[axis] - rim) / ta
+                rim    = r * (r_l[axis]*cos_phi + d_l[axis]*sin_phi)
+                t_vals = (wall_val - C_l[axis] - rim) / ta
                 valid  = t_vals > 0
                 if not valid.any():
                     continue
-                z_vals = C[2] + tAxis[2]*t_vals + r*(rAxis[2]*cos_phi + dAxis2[2]*sin_phi)
-                z_min  = z_vals[valid].min()
-                if z_min > 0:
-                    wall_h = z_min if wall_h is None else min(wall_h, z_min)
+                z_vals = C_l[2] + t_l[2]*t_vals + r*(r_l[2]*cos_phi + d_l[2]*sin_phi)
+                z_masked = np.where(valid, z_vals, np.inf)
+                k = int(np.argmin(z_masked))
+                z_min = z_masked[k]
+                if not np.isfinite(z_min) or z_min <= 0:
+                    continue
+                if wall_h is None or z_min < wall_h:
+                    wall_h = z_min
+                    other_axis = 1 - axis
+                    other_val = (C_l[other_axis] + t_l[other_axis]*t_vals[k]
+                                 + r*(r_l[other_axis]*cos_phi[k] + d_l[other_axis]*sin_phi[k]))
+                    crit_point_uv = (wall_val, other_val) if axis == 0 else (other_val, wall_val)
+                    crit_wall = wname
+
+    crit_point_world = None
+    if crit_point_uv is not None:
+        cx, cy = to_world_xy(crit_point_uv[0], crit_point_uv[1], ang)
+        crit_point_world = (cx, cy, wall_h)
 
     if wall_h is None:
         tol = m + 50
-        near_ew = (cloud[:,0] >= ex-tol) | (cloud[:,0] <= wx+tol)
-        near_ns = (cloud[:,1] >= ny-tol) | (cloud[:,1] <= sy+tol)
+        near_ew = (u >= eu-tol) | (u <= wu+tol)
+        near_ns = (v >= nv-tol) | (v <= sv+tol)
         wall_pts = cloud[near_ew | near_ns]
         wall_h = wall_pts[:,2].max() if len(wall_pts) > 0 else cloud[:,2].max()
 
     return dict(
-        ex=ex_w, wx=wx_w, ny=ny_w, sy=sy_w,
+        ex=eu_w, wx=wu_w, ny=nv_w, sy=sv_w,
         hz=wall_h,
-        ew=ex_w-wx_w, ns=ny_w-sy_w,
+        ew=eu_w-wu_w, ns=nv_w-sv_w,
         h=wall_h,
-        eMax=ex, wMax=-wx,
+        eMax=eu, wMax=-wu,
+        wall_angle_deg=ang,
+        crit_point=crit_point_world,   # (x,y,z) world coords of the point that
+                                        # sets the wall height, or None if the
+                                        # fallback (no-poses) path was used
+        crit_wall=crit_wall,           # 'N'/'S'/'E'/'W', or None
     )
 
 def shed_wireframe(box):
     ex,wx = box['ex'],box['wx']; ny,sy = box['ny'],box['sy']; hz=box['hz']
-    pts = np.array([[ex,ny,0],[wx,ny,0],[wx,sy,0],[ex,sy,0],
-                    [ex,ny,hz],[wx,ny,hz],[wx,sy,hz],[ex,sy,hz]],float)
+    ang = box.get('wall_angle_deg', 0.0)
+    corners_uv = [(ex,ny),(wx,ny),(wx,sy),(ex,sy)]
+    corners_xy = [to_world_xy(u, v, ang) for u, v in corners_uv]
+    pts = np.array([[x,y,0] for x,y in corners_xy] +
+                    [[x,y,hz] for x,y in corners_xy], float)
     lines=[]
     for a,b in [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],
                 [0,4],[1,5],[2,6],[3,7]]:
@@ -495,18 +610,39 @@ class HorizonCanvas(FigureCanvas):
 # Background worker
 # ─────────────────────────────────────────────────────────────────
 class EnvelopeWorker(QThread):
+    # Emits (dict: telescope_id -> point cloud ndarray, combined shed box)
     finished = pyqtSignal(object, object)
 
-    def __init__(self, p, horizon):
+    def __init__(self, shed_p, telescopes, horizon):
+        """telescopes: list of (tel_id, tel_params_dict, pier_world_xy)."""
         super().__init__()
-        self.p       = p.copy()
-        self.horizon = horizon
+        self.shed_p     = dict(shed_p)
+        self.telescopes = [(tid, dict(p), tuple(pier_xy))
+                            for tid, p, pier_xy in telescopes]
+        self.horizon    = horizon
 
     def run(self):
-        cloud, poses = build_envelope(self.p, self.horizon)
-        wo = {k: self.p.get(k, 0) for k in ('wall_n','wall_s','wall_e','wall_w')}
-        box          = compute_shed(cloud, self.p['margin'], poses, wo)
-        self.finished.emit(cloud, box)
+        clouds    = {}
+        all_cloud = []
+        all_poses = []
+        for tid, p, pier_xy in self.telescopes:
+            merged = dict(p)
+            merged['lat_deg']   = self.shed_p['lat_deg']
+            merged['ha_steps']  = self.shed_p['ha_steps']
+            merged['dec_steps'] = self.shed_p['dec_steps']
+            cloud, poses = build_envelope(merged, self.horizon, pier_xy)
+            clouds[tid] = cloud
+            if len(cloud):
+                all_cloud.append(cloud)
+            all_poses.extend(poses)
+
+        combined = (np.concatenate(all_cloud, axis=0)
+                    if all_cloud else np.zeros((0, 3)))
+        wo  = {k: self.shed_p.get(k, 0) for k in
+               ('wall_n', 'wall_s', 'wall_e', 'wall_w')}
+        ang = self.shed_p.get('wall_angle_deg', 0)
+        box = compute_shed(combined, self.shed_p['margin'], all_poses, wo, ang)
+        self.finished.emit(clouds, box)
 
 # ─────────────────────────────────────────────────────────────────
 # Labelled slider
@@ -559,21 +695,22 @@ class GEMWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("AstroShed — Minimum Size Estimator")
-        self.resize(1400, 900)
-        self.p        = DEFAULTS.copy()
-        self.cloud    = np.zeros((0,3))
-        self.box      = None
-        self.horizon  = HorizonProfile(flat_alt=float(self.p['alt_min']))
-        self.pose_actors = []
-        self.env_actors  = []
-        self.worker      = None
+        self.resize(1440, 920)
+        self.p            = SHED_DEFAULTS.copy()   # shed-level params
+        self.horizon      = HorizonProfile(flat_alt=float(self.p['alt_min']))
+        self.telescopes   = []                     # list of telescope dicts
+        self.next_tel_id  = 1
+        self.cloud_by_tel = {}                      # tel_id -> point cloud
+        self.box          = None                    # combined shed box
+        self.env_actors   = []
+        self.worker       = None
         self._build_ui()
         self._setup_scene()
-        self._init_mount()
-        self._update_alt_label()
+        self._add_telescope()          # start with one telescope
         self._update_horizon_plot()
         self._compute_envelope()
 
+    # ── UI construction ──────────────────────────────────────────
     def _build_ui(self):
         # ── Menu bar ──────────────────────────────────────────
         menubar = self.menuBar()
@@ -594,8 +731,8 @@ class GEMWindow(QMainWindow):
 
         # ── Left panel ────────────────────────────────────────
         panel = QWidget()
-        panel.setFixedWidth(420)
-        panel.setMaximumWidth(420)
+        panel.setFixedWidth(440)
+        panel.setMaximumWidth(440)
         panel.setStyleSheet("background:#1a1a2a;")
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(8,8,8,8)
@@ -612,6 +749,7 @@ class GEMWindow(QMainWindow):
         scroll_layout.setContentsMargins(0,0,0,0)
         scroll_layout.setSpacing(6)
         scroll.setWidget(scroll_content)
+        self._scroll_layout = scroll_layout
 
         # ── Right side: 3D view on top, horizon panel below ───
         right_widget = QWidget()
@@ -639,61 +777,27 @@ class GEMWindow(QMainWindow):
                 vb.addWidget(sl)
                 widgets[key] = sl
             return gb, widgets
+        self._group = group   # reused by telescope blocks
 
-        self.sliders = {}
+        # ── Shed-level parameters ──────────────────────────────
+        shed_header = QLabel("Shed")
+        shed_header.setStyleSheet("color:#88aaff;font-size:13px;font-weight:bold;")
+        scroll_layout.addWidget(shed_header)
 
-        # Pose
-        gb, w = group("Telescope orientation", [
-            ('pose_ha_deg',  'Hour angle (°)',   -180,180, self.p['pose_ha_deg'],  0, 1.0),
-            ('pose_dec_deg', 'Declination (°)',   -180,180, self.p['pose_dec_deg'], 0, 1.0),
-        ])
-        self.sliders.update(w); scroll_layout.addWidget(gb)
+        self.sliders = {}   # shed-level sliders only
 
-        # Alt/Az readout
-        self.alt_lbl = QLabel("Alt: --    Az: --")
-        self.alt_lbl.setStyleSheet(
-            "color:#ffdd88; font-size:12px; font-weight:bold;"
-            "padding:4px 6px; background:#1a1400; border-radius:4px;")
-        self.alt_lbl.setAlignment(Qt.AlignCenter)
-        self.alt_lbl.setWordWrap(True)
-        self.alt_lbl.setMaximumWidth(400)
-        scroll_layout.addWidget(self.alt_lbl)
-
-        # Site
         gb, w = group("Site", [
-            ('lat_deg',        'Latitude (°)',        20,  70, self.p['lat_deg'],        1, 0.1),
-            ('pier_h',         'Pier height (mm)',   400,1800, self.p['pier_h'],         0, 1.0),
-            ('margin',         'Safety margin (mm)',   0, 500, self.p['margin'],         0, 1.0),
+            ('lat_deg', 'Latitude (°)',       20,  70, self.p['lat_deg'], 1, 0.1),
+            ('margin',  'Safety margin (mm)',  0, 500, self.p['margin'],  0, 1.0),
         ])
         self.sliders.update(w); scroll_layout.addWidget(gb)
 
-        # Mount
-        gb, w = group("Mount", [
-            ('pa_len',         'Polar axis (mm)',     150, 500, self.p['pa_len'],         0, 1.0),
-            ('dec_arm',        'DEC arm (mm)',         50, 600, self.p['dec_arm'],         0, 1.0),
-            ('cw_shaft',       'CW shaft (mm)',       200, 800, self.p['cw_shaft'],        0, 1.0),
-            ('cw_diam',        'CW diameter (mm)',     80, 350, self.p['cw_diam'],         0, 1.0),
-            ('cw_pos',         'CW position (%)',      10,  95, self.p['cw_pos'],          0, 1.0),
-            ('meridian_limit', 'CW-up max angle (°)',  0,  90, self.p['meridian_limit'],  0, 1.0),
-        ])
-        self.sliders.update(w); scroll_layout.addWidget(gb)
-
-        # Telescope
-        gb, w = group("Telescope dimensions", [
-            ('tube_len',  'Tube length (mm)',   800,3000, self.p['tube_len'],  0, 1.0),
-            ('tube_diam', 'Tube diameter (mm)', 100, 700, self.p['tube_diam'], 0, 1.0),
-            ('balance',   'Balance from front', 100,1900, self.p['balance'],   0, 1.0),
-        ])
-        self.sliders.update(w); scroll_layout.addWidget(gb)
-
-        # Envelope quality
         gb, w = group("Envelope quality", [
             ('ha_steps',  'HA samples',  12, 72, self.p['ha_steps'],  0, 1.0),
             ('dec_steps', 'Dec samples', 12, 48, self.p['dec_steps'], 0, 1.0),
         ])
         self.sliders.update(w); scroll_layout.addWidget(gb)
 
-        # Wall positions
         gb, w = group("Wall positions (extra offset mm)", [
             ('wall_n', 'North wall',  0, 2000, self.p['wall_n'], 0, 1.0),
             ('wall_s', 'South wall',  0, 2000, self.p['wall_s'], 0, 1.0),
@@ -702,10 +806,38 @@ class GEMWindow(QMainWindow):
         ])
         self.sliders.update(w); scroll_layout.addWidget(gb)
 
+        gb, w = group("Shed orientation", [
+            ('wall_angle_deg', 'Wall angle (°)', -180, 180,
+             self.p['wall_angle_deg'], 0, 1.0),
+        ])
+        self.sliders.update(w); scroll_layout.addWidget(gb)
+
+        for key, sl in self.sliders.items():
+            sl.connect(lambda val, k=key: self._on_shed_param_change(k, val))
+
+        # ── Telescopes ──────────────────────────────────────────
+        tel_header = QLabel("Telescopes")
+        tel_header.setStyleSheet(
+            "color:#88aaff;font-size:13px;font-weight:bold;margin-top:8px;")
+        scroll_layout.addWidget(tel_header)
+
+        self.tel_list_widget = QWidget()
+        self.tel_list_layout = QVBoxLayout(self.tel_list_widget)
+        self.tel_list_layout.setContentsMargins(0,0,0,0)
+        self.tel_list_layout.setSpacing(6)
+        scroll_layout.addWidget(self.tel_list_widget)
+
+        self.btn_add_tel = QPushButton("+ Add telescope")
+        self.btn_add_tel.setStyleSheet(
+            "QPushButton{background:#223322;color:#aaffaa;font-size:11px;"
+            "font-weight:bold;padding:6px;border-radius:4px;border:none;}"
+            "QPushButton:hover{background:#335533;}")
+        self.btn_add_tel.clicked.connect(lambda checked=False: self._add_telescope())
+        scroll_layout.addWidget(self.btn_add_tel)
+
         scroll_layout.addStretch()
         panel_layout.addWidget(scroll)
 
-        # Compute button
         # Config load/save
         cfg_row = QHBoxLayout()
         BTN2 = ("QPushButton{{background:{bg};color:{fg};font-size:11px;"
@@ -737,7 +869,7 @@ class GEMWindow(QMainWindow):
             "color:#aaffaa;font-size:12px;padding:6px;"
             "background:#0a1a0a;border-radius:4px;")
         self.result_lbl.setWordWrap(True)
-        self.result_lbl.setFixedHeight(140)
+        self.result_lbl.setFixedHeight(160)
         panel_layout.addWidget(self.result_lbl)
 
         root.addWidget(panel)
@@ -795,14 +927,126 @@ class GEMWindow(QMainWindow):
         right_layout.addWidget(hz_bottom, stretch=0)
         root.addWidget(right_widget, stretch=1)
 
-        # Connect pose sliders for live update
-        self.sliders['pose_ha_deg'].connect(self._on_pose_change)
-        self.sliders['pose_dec_deg'].connect(self._on_pose_change)
+    # ── Telescope block UI ───────────────────────────────────────
+    def _build_telescope_block(self, tel):
+        color = tel['color']
+        gb = QGroupBox("●  Telescope {}".format(tel['id']))
+        gb.setStyleSheet("""
+            QGroupBox {{
+                color:#aaaacc; font-size:12px; font-weight:bold;
+                border:2px solid {c}; border-radius:5px;
+                margin-top:8px; padding-top:6px; background:#16162a;
+            }}
+            QGroupBox::title {{ subcontrol-origin:margin; left:8px; color:{c}; }}
+        """.format(c=color))
+        vb = QVBoxLayout(gb)
+        vb.setSpacing(2); vb.setContentsMargins(4,6,4,4)
 
-        # Connect other sliders (param change only)
-        for key, sl in self.sliders.items():
+        rm_row = QHBoxLayout()
+        rm_row.addStretch()
+        btn_rm = QPushButton("✕ Remove")
+        btn_rm.setStyleSheet(
+            "QPushButton{background:#442222;color:#ffaaaa;font-size:10px;"
+            "padding:3px 8px;border-radius:3px;border:none;}"
+            "QPushButton:hover{background:#663333;}")
+        btn_rm.clicked.connect(lambda checked=False, tid=tel['id']: self._remove_telescope(tid))
+        rm_row.addWidget(btn_rm)
+        vb.addLayout(rm_row)
+
+        sliders = {}
+        def sub(label_txt, defs):
+            lbl = QLabel(label_txt)
+            lbl.setStyleSheet(
+                "color:{c}; font-size:10px; font-weight:bold; margin-top:4px;".format(c=color))
+            vb.addWidget(lbl)
+            for key,label,vmin,vmax,val,dec,scale in defs:
+                sl = LabelledSlider(label, vmin, vmax, val, dec, scale)
+                vb.addWidget(sl)
+                sliders[key] = sl
+
+        p = tel['p']
+        sub("Position (shed-local, mm)", [
+            ('pier_u', 'U (E/W in shed)', -5000, 5000, p['pier_u'], 0, 1.0),
+            ('pier_v', 'V (N/S in shed)', -5000, 5000, p['pier_v'], 0, 1.0),
+        ])
+        sub("Orientation", [
+            ('pose_ha_deg',  'Hour angle (°)',   -180,180, p['pose_ha_deg'],  0, 1.0),
+            ('pose_dec_deg', 'Declination (°)',   -180,180, p['pose_dec_deg'], 0, 1.0),
+        ])
+        alt_lbl = QLabel("Alt: --    Az: --")
+        alt_lbl.setStyleSheet(
+            "color:#ffdd88; font-size:11px; font-weight:bold;"
+            "padding:3px 5px; background:#1a1400; border-radius:4px;")
+        alt_lbl.setWordWrap(True)
+        vb.addWidget(alt_lbl)
+        tel['alt_lbl'] = alt_lbl
+
+        sub("Mount", [
+            ('pier_h',         'Pier height (mm)',   400,1800, p['pier_h'],         0, 1.0),
+            ('pa_len',         'Polar axis (mm)',     150, 500, p['pa_len'],         0, 1.0),
+            ('dec_arm',        'DEC arm (mm)',         50, 600, p['dec_arm'],         0, 1.0),
+            ('cw_shaft',       'CW shaft (mm)',       200, 800, p['cw_shaft'],        0, 1.0),
+            ('cw_diam',        'CW diameter (mm)',     80, 350, p['cw_diam'],         0, 1.0),
+            ('cw_pos',         'CW position (%)',      10,  95, p['cw_pos'],          0, 1.0),
+            ('meridian_limit', 'CW-up max angle (°)',   0,  90, p['meridian_limit'],  0, 1.0),
+        ])
+        sub("Telescope dimensions", [
+            ('tube_len',  'Tube length (mm)',   800,3000, p['tube_len'],  0, 1.0),
+            ('tube_diam', 'Tube diameter (mm)', 100, 700, p['tube_diam'], 0, 1.0),
+            ('balance',   'Balance from front', 100,1900, p['balance'],   0, 1.0),
+        ])
+
+        tel['sliders'] = sliders
+        tid = tel['id']
+        sliders['pose_ha_deg'].connect(lambda val, t=tid: self._on_pose_change(t, val))
+        sliders['pose_dec_deg'].connect(lambda val, t=tid: self._on_pose_change(t, val))
+        for key, sl in sliders.items():
             if key not in ('pose_ha_deg','pose_dec_deg'):
-                sl.connect(lambda val, k=key: self._on_param_change(k, val))
+                sl.connect(lambda val, t=tid, k=key: self._on_tel_param_change(t, k, val))
+
+        return gb
+
+    # ── Telescope management ──────────────────────────────────────
+    def _get_tel(self, tid):
+        return next((t for t in self.telescopes if t['id'] == tid), None)
+
+    def _add_telescope(self, init=None):
+        tid = self.next_tel_id
+        self.next_tel_id += 1
+        color = TELESCOPE_COLORS[(tid - 1) % len(TELESCOPE_COLORS)]
+        p = TELESCOPE_DEFAULTS.copy()
+        # Stagger default position along the shed's u-axis so a newly
+        # added telescope doesn't start out coincident with an existing one.
+        p['pier_u'] = float(len(self.telescopes) * 1800.0)
+        p['pier_v'] = 0.0
+        if init:
+            p.update({k: v for k, v in init.items() if k in TELESCOPE_DEFAULTS})
+        tel = dict(id=tid, p=p, color=color, mount_meshes=[], pose_actors=[])
+        gb = self._build_telescope_block(tel)
+        tel['group'] = gb
+        self.telescopes.append(tel)
+        self.tel_list_layout.addWidget(gb)
+        self._update_alt_label(tel)
+        if hasattr(self, 'vtk_widget'):
+            self._init_mount_for(tel)
+        return tel
+
+    def _remove_telescope(self, tid, force=False):
+        if not force and len(self.telescopes) <= 1:
+            QMessageBox.information(self, "Cannot remove",
+                                    "At least one telescope is required.")
+            return
+        idx = next((i for i, t in enumerate(self.telescopes) if t['id'] == tid), None)
+        if idx is None:
+            return
+        tel = self.telescopes.pop(idx)
+        for a in tel.get('pose_actors', []):
+            if a:
+                try: self.vtk_widget.remove_actor(a)
+                except Exception: pass
+        self.cloud_by_tel.pop(tid, None)
+        tel['group'].setParent(None)
+        tel['group'].deleteLater()
 
     # ── Scene setup ───────────────────────────────────────────
     def _setup_scene(self):
@@ -820,46 +1064,63 @@ class GEMWindow(QMainWindow):
                                 bold=True,show_points=False)
         pl.show_axes()
         pl.camera.up = (0,0,1)
-        pl.camera_position = [(5000,-7000,4000),(0,0,1200),(0,0,1)]
+        pl.camera_position = [(6000,-8000,4500),(0,0,1200),(0,0,1)]
         try:
             from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTerrain
             pl.interactor.SetInteractorStyle(vtkInteractorStyleTerrain())
         except Exception:
             pass
 
-    # ── Mount ─────────────────────────────────────────────────
-    def _init_mount(self):
+    # ── Mount (per telescope) ────────────────────────────────────
+    def _merged_params(self, tel):
+        m = dict(tel['p'])
+        m['lat_deg'] = self.p['lat_deg']
+        return m
+
+    def _pier_world_xy(self, tel):
+        return to_world_xy(float(tel['p']['pier_u']), float(tel['p']['pier_v']),
+                           float(self.p.get('wall_angle_deg', 0)))
+
+    def _init_mount_for(self, tel):
         pl = self.vtk_widget
-        self.mount_meshes = []
-        self.pose_actors  = []
-        for mesh,color,opacity in build_mount_meshes(self.p):
+        pier_xy = self._pier_world_xy(tel)
+        meshes, actors = [], []
+        for mesh,color,opacity in build_mount_meshes(
+                self._merged_params(tel), pier_xy, tel['color']):
             if mesh is None:
-                self.mount_meshes.append(None)
-                self.pose_actors.append(None)
+                meshes.append(None); actors.append(None)
                 continue
             ug = mesh.extract_surface(algorithm='dataset_surface')
             a  = pl.add_mesh(ug,color=color,opacity=opacity,smooth_shading=True)
-            self.mount_meshes.append(ug)
-            self.pose_actors.append(a)
+            meshes.append(ug); actors.append(a)
+        tel['mount_meshes'] = meshes
+        tel['pose_actors']  = actors
 
-    def _draw_mount(self):
-        for i,(mesh,color,opacity) in enumerate(build_mount_meshes(self.p)):
-            old = self.mount_meshes[i]
+    def _draw_mount_for(self, tel):
+        pier_xy = self._pier_world_xy(tel)
+        meshes = tel.get('mount_meshes', [])
+        for i,(mesh,color,opacity) in enumerate(build_mount_meshes(
+                self._merged_params(tel), pier_xy, tel['color'])):
+            old = meshes[i] if i < len(meshes) else None
             if old is None or mesh is None: continue
             new_surf = mesh.extract_surface(algorithm='dataset_surface')
             if new_surf.n_points == old.n_points:
                 old.points[:] = new_surf.points
                 old.Modified()
             else:
-                a = self.pose_actors[i]
+                a = tel['pose_actors'][i]
                 if a:
                     try: self.vtk_widget.remove_actor(a)
                     except Exception: pass
                 a = self.vtk_widget.add_mesh(new_surf,color=color,
                                              opacity=opacity,smooth_shading=True)
-                self.mount_meshes[i] = new_surf
-                self.pose_actors[i]  = a
+                tel['mount_meshes'][i] = new_surf
+                tel['pose_actors'][i]  = a
         self.vtk_widget.render()
+
+    def _draw_mount(self):
+        for tel in self.telescopes:
+            self._draw_mount_for(tel)
 
     # ── Envelope ──────────────────────────────────────────────
     def _draw_envelope(self):
@@ -869,78 +1130,120 @@ class GEMWindow(QMainWindow):
             except Exception: pass
         self.env_actors.clear()
 
-        cloud,box = self.cloud,self.box
-        if len(cloud)>0:
+        for tel in self.telescopes:
+            cloud = self.cloud_by_tel.get(tel['id'])
+            if cloud is None or len(cloud) == 0:
+                continue
+            color = tel['color']
             a = pl.add_mesh(pv.PolyData(cloud.astype(np.float32)),
-                            color='#4499ff',point_size=3,
-                            render_points_as_spheres=True,opacity=0.15)
+                            color=color,point_size=3,
+                            render_points_as_spheres=True,opacity=0.18)
             self.env_actors.append(a)
             shadow=cloud.copy().astype(np.float32); shadow[:,2]=2.
-            a = pl.add_mesh(pv.PolyData(shadow),color='#44ccff',
-                            point_size=3,render_points_as_spheres=True,opacity=0.40)
+            a = pl.add_mesh(pv.PolyData(shadow),color=color,
+                            point_size=3,render_points_as_spheres=True,opacity=0.45)
             self.env_actors.append(a)
+
+        box = self.box
         if box:
+            ang = box.get('wall_angle_deg', 0.0)
             a = pl.add_mesh(shed_wireframe(box),color='#44ee66',line_width=2)
             self.env_actors.append(a)
-            fp=np.array([[box['ex'],box['ny'],3],[box['wx'],box['ny'],3],
-                         [box['wx'],box['sy'],3],[box['ex'],box['sy'],3]],float)
+            corners_uv = [(box['ex'],box['ny']),(box['wx'],box['ny']),
+                          (box['wx'],box['sy']),(box['ex'],box['sy'])]
+            corners_xy = [to_world_xy(u,v,ang) for u,v in corners_uv]
+            fp=np.array([[x,y,3] for x,y in corners_xy],float)
             fl=pv.PolyData(); fl.points=fp
             fl.lines=np.array([2,0,1,2,1,2,2,2,3,2,3,0])
             a=pl.add_mesh(fl,color='#aaffaa',line_width=3)
             self.env_actors.append(a)
-            cx=(box['ex']+box['wx'])/2.; cy=(box['ny']+box['sy'])/2.
+            cu=(box['ex']+box['wx'])/2.; cv=(box['ny']+box['sy'])/2.
+            lbl_ew_x, lbl_ew_y = to_world_xy(cu, box['sy']-400, ang)
+            lbl_ns_x, lbl_ns_y = to_world_xy(box['ex']+400, cv, ang)
+            lbl_h_x,  lbl_h_y  = to_world_xy(box['ex']+400, box['ny'], ang)
             for pt,txt in [
-                ([cx,box['sy']-400,5],   "E-W: {:.2f}m".format(box['ew']/1000)),
-                ([box['ex']+400,cy,5],   "N-S: {:.2f}m".format(box['ns']/1000)),
-                ([box['ex']+400,box['ny'],box['hz']/2], "H: {:.2f}m".format(box['h']/1000)),
+                ([lbl_ew_x,lbl_ew_y,5],   "E-W: {:.2f}m".format(box['ew']/1000)),
+                ([lbl_ns_x,lbl_ns_y,5],   "N-S: {:.2f}m".format(box['ns']/1000)),
+                ([lbl_h_x,lbl_h_y,box['hz']/2], "H: {:.2f}m".format(box['h']/1000)),
             ]:
                 a=pl.add_point_labels([np.array(pt,dtype=float)],[txt],
                                       font_size=13,text_color='#aaffaa',
                                       bold=True,show_points=False)
                 self.env_actors.append(a)
 
-            # Pier-to-wall arrows at floor level (Z=10)
+            # Red marker at the exact point that sets the shed's required
+            # wall height — the tightest sky-clearance constraint across
+            # every telescope's valid poses and every wall.
+            if box.get('crit_point') is not None:
+                cx, cy, cz = box['crit_point']
+                marker = pv.Sphere(radius=60., center=(cx, cy, cz))
+                a = pl.add_mesh(marker, color='#ff3333')
+                self.env_actors.append(a)
+                a = pl.add_point_labels(
+                    [np.array([cx, cy, cz], dtype=float)],
+                    ["Max-height point ({} wall): {:.2f}m".format(
+                        box.get('crit_wall', '?'), cz/1000)],
+                    font_size=13, text_color='#ff5555',
+                    bold=True, show_points=False)
+                self.env_actors.append(a)
+
+            # Pier-to-wall arrows at floor level (Z=10), one set per
+            # telescope, drawn in that telescope's colour. Each arrow runs
+            # perpendicular to its wall FROM THAT TELESCOPE'S OWN pier
+            # position (in shed-local u,v), not from the shed origin.
             zh = 10.
-            pier = np.array([0., 0., zh])
-            arrow_color = '#ffdd44'
-            for wall_pt, label_offset, dist, txt in [
-                (np.array([0.,        box['ny'], zh]), np.array([200., 0., 0.]),
-                 box['ny'],  "→N {:.0f}mm".format(box['ny'])),
-                (np.array([0.,        box['sy'], zh]), np.array([200., 0., 0.]),
-                 -box['sy'], "→S {:.0f}mm".format(-box['sy'])),
-                (np.array([box['ex'], 0.,        zh]), np.array([0., 200., 0.]),
-                 box['ex'],  "→E {:.0f}mm".format(box['ex'])),
-                (np.array([box['wx'], 0.,        zh]), np.array([0., 200., 0.]),
-                 -box['wx'], "→W {:.0f}mm".format(-box['wx'])),
-            ]:
-                direction = wall_pt - pier
-                length    = np.linalg.norm(direction)
-                if length < 1.: continue
-                arrow = pv.Arrow(start=pier, direction=direction,
-                                 tip_length=0.08, tip_radius=0.03,
-                                 shaft_radius=0.01, scale=length)
-                a = pl.add_mesh(arrow, color=arrow_color)
-                self.env_actors.append(a)
-                mid = (pier + wall_pt) / 2. + label_offset
-                a = pl.add_point_labels([mid], [txt],
-                                        font_size=12, text_color=arrow_color,
-                                        bold=True, show_points=False)
-                self.env_actors.append(a)
-            asym=abs(box['eMax']-box['wMax'])
+            lbl_u, lbl_v   = to_world_xy(200., 0., ang)
+            lbl_u2, lbl_v2 = to_world_xy(0., 200., ang)
+            for tel in self.telescopes:
+                pier_u = float(tel['p']['pier_u'])
+                pier_v = float(tel['p']['pier_v'])
+                pier_x, pier_y = self._pier_world_xy(tel)
+                pier = np.array([pier_x, pier_y, zh])
+                arrow_color = tel['color']
+
+                # Wall points directly "in front of" this telescope's own
+                # pier: same u as the pier for N/S walls, same v for E/W.
+                n_wx, n_wy = to_world_xy(pier_u, box['ny'], ang)
+                s_wx, s_wy = to_world_xy(pier_u, box['sy'], ang)
+                e_wx, e_wy = to_world_xy(box['ex'], pier_v, ang)
+                w_wx, w_wy = to_world_xy(box['wx'], pier_v, ang)
+
+                for wall_pt, label_offset, txt in [
+                    (np.array([n_wx, n_wy, zh]), np.array([lbl_u, lbl_v, 0.]),
+                     "T{}→N {:.0f}mm".format(tel['id'], box['ny']-pier_v)),
+                    (np.array([s_wx, s_wy, zh]), np.array([lbl_u, lbl_v, 0.]),
+                     "T{}→S {:.0f}mm".format(tel['id'], pier_v-box['sy'])),
+                    (np.array([e_wx, e_wy, zh]), np.array([lbl_u2, lbl_v2, 0.]),
+                     "T{}→E {:.0f}mm".format(tel['id'], box['ex']-pier_u)),
+                    (np.array([w_wx, w_wy, zh]), np.array([lbl_u2, lbl_v2, 0.]),
+                     "T{}→W {:.0f}mm".format(tel['id'], pier_u-box['wx'])),
+                ]:
+                    direction = wall_pt - pier
+                    length    = np.linalg.norm(direction)
+                    if length < 1.: continue
+                    arrow = pv.Arrow(start=pier, direction=direction,
+                                     tip_length=0.06, tip_radius=0.025,
+                                     shaft_radius=0.008, scale=length)
+                    a = pl.add_mesh(arrow, color=arrow_color)
+                    self.env_actors.append(a)
+                    mid = (pier + wall_pt) / 2. + label_offset
+                    a = pl.add_point_labels([mid], [txt],
+                                            font_size=11, text_color=arrow_color,
+                                            bold=True, show_points=False)
+                    self.env_actors.append(a)
+
             surface = box['ew'] * box['ns'] / 1e6   # m²
+            n_tel = len(self.telescopes)
             txt=("E-W width:    {:.2f} m\n"
                  "N-S depth:    {:.2f} m\n"
                  "Surface:      {:.2f} m²\n"
                  "Clear height: {:.2f} m\n"
-                 "E reach: {:.0f}mm   W reach: {:.0f}mm\n"
-                 "Pier→N: {:.0f}mm   Pier→S: {:.0f}mm\n"
-                 "Pier→E: {:.0f}mm   Pier→W: {:.0f}mm").format(
-                box['ew']/1000, box['ns']/1000, surface, box['h']/1000,
-                box['eMax'], box['wMax'],
-                box['ny'], -box['sy'],
-                box['ex'], -box['wx'])
-            if asym>80:
-                txt+="\n⚠ E/W asymmetry: {:.0f}mm — pier off-centre".format(asym)
+                 "{} telescope(s) — coloured envelopes/tubes in the 3D\n"
+                 "view identify which is which; rotate the view to check\n"
+                 "visually that no two overlap.").format(
+                box['ew']/1000, box['ns']/1000, surface, box['h']/1000, n_tel)
+            if abs(ang) > 1e-6:
+                txt+="\nWalls rotated {:+.0f}° from true N/E".format(ang)
             self.result_lbl.setText(txt)
         pl.render()
 
@@ -988,8 +1291,8 @@ class GEMWindow(QMainWindow):
 
     def _on_horizon_edited(self, horizon):
         # Called when user drags the horizon chart
-        # Horizon object is already updated; just refresh the alt label
-        self._update_alt_label()
+        for tel in self.telescopes:
+            self._update_alt_label(tel)
 
     def _on_altmin_change(self, val):
         self.p['alt_min'] = val
@@ -998,9 +1301,10 @@ class GEMWindow(QMainWindow):
             self._update_horizon_plot()
 
     # ── Callbacks ─────────────────────────────────────────────
-    def _update_alt_label(self):
-        ha  = float(self.p['pose_ha_deg'])
-        dec = float(self.p['pose_dec_deg'])
+    def _update_alt_label(self, tel):
+        p   = tel['p']
+        ha  = float(p['pose_ha_deg'])
+        dec = float(p['pose_dec_deg'])
         lat = float(self.p['lat_deg'])
         alt = compute_altitude(ha, dec, lat)
         az  = compute_azimuth(ha, dec, lat)
@@ -1008,53 +1312,68 @@ class GEMWindow(QMainWindow):
         below = alt < min_alt
         color = "#ff6666" if below else "#ffdd88"
         warn  = "  ⚠ below horizon" if below else ""
-        self.alt_lbl.setStyleSheet(
-            "color:"+color+";font-size:12px;font-weight:bold;"
-            "padding:4px 6px;background:#1a1400;border-radius:4px;")
-        ha_deg = float(self.p['pose_ha_deg'])
-        ha_deg = ((ha_deg + 180.) % 360.) - 180.  # normalise to -180..+180
-        ml     = float(self.p.get('meridian_limit', 45))
-        # Forbidden zone: -(180-ml) <= HA <= -ml
-        lo = -(180.0 - ml)   # e.g. -135 for ml=45
-        hi = -ml             # e.g.  -45 for ml=45
+        ha_deg = ((ha + 180.) % 360.) - 180.  # normalise to -180..+180
+        ml     = float(p.get('meridian_limit', 45))
+        lo = -(180.0 - ml); hi = -ml
         cw_str = ""
         if lo <= ha_deg <= hi:
-            # Inside forbidden zone
             cw_str = "  ⚠ CW-up forbidden!"
             color  = "#ff6666"
         elif -ml < ha_deg < 0:
-            # Approaching forbidden zone from safe side (between 0 and -ml)
             cw_str = "  CW approaching ({:.0f}°, limit {:.0f}°)".format(ha_deg, -ml)
-        self.alt_lbl.setStyleSheet(
+        tel['alt_lbl'].setStyleSheet(
             "color:"+color+";font-size:11px;font-weight:bold;"
-            "padding:4px 6px;background:#1a1400;border-radius:4px;")
-        self.alt_lbl.setText(
+            "padding:3px 5px;background:#1a1400;border-radius:4px;")
+        tel['alt_lbl'].setText(
             "Alt:{:+.1f}°  Az:{:.1f}°  Hz:{:.1f}°{}{}".format(
                 alt, az, min_alt, warn, cw_str))
 
-    def _on_pose_change(self, val):
-        self.p['pose_ha_deg']  =  self.sliders['pose_ha_deg'].value()
-        self.p['pose_dec_deg'] =  self.sliders['pose_dec_deg'].value()
-        self._update_alt_label()
-        self._draw_mount()
+    def _on_pose_change(self, tid, val):
+        tel = self._get_tel(tid)
+        if tel is None: return
+        tel['p']['pose_ha_deg']  = tel['sliders']['pose_ha_deg'].value()
+        tel['p']['pose_dec_deg'] = tel['sliders']['pose_dec_deg'].value()
+        self._update_alt_label(tel)
+        self._draw_mount_for(tel)
 
-    def _on_param_change(self, key, val):
+    def _on_tel_param_change(self, tid, key, val):
+        tel = self._get_tel(tid)
+        if tel is None: return
+        tel['p'][key] = val
+        if key in ('pier_u', 'pier_v'):
+            # Position moved: refresh this telescope's 3D mount immediately.
+            self._draw_mount_for(tel)
+
+    def _on_shed_param_change(self, key, val):
         self.p[key] = val
+        if key == 'wall_angle_deg':
+            # Telescope positions are defined in the shed-local frame, so
+            # rotating the shed moves every telescope's world position too.
+            self._draw_mount()
 
     def _compute_envelope(self):
         if self.worker and self.worker.isRunning(): return
         for key,sl in self.sliders.items():
             self.p[key] = sl.value()
         self.p['alt_min'] = self.sl_altmin.value()
+
+        tel_data = []
+        for tel in self.telescopes:
+            for key, sl in tel['sliders'].items():
+                tel['p'][key] = sl.value()
+            pier_xy = self._pier_world_xy(tel)
+            tel_data.append((tel['id'], dict(tel['p']), pier_xy))
+
         self.btn_compute.setEnabled(False)
         self.btn_compute.setText("Computing…")
         self.result_lbl.setText("Computing envelope, please wait…")
-        self.worker = EnvelopeWorker(self.p, self.horizon)
+        self.worker = EnvelopeWorker(self.p, tel_data, self.horizon)
         self.worker.finished.connect(self._on_envelope_done)
         self.worker.start()
 
-    def _on_envelope_done(self, cloud, box):
-        self.cloud = cloud; self.box = box
+    def _on_envelope_done(self, clouds_by_tel, box):
+        self.cloud_by_tel = clouds_by_tel
+        self.box = box
         self._draw_envelope()
         self._draw_mount()
         self.btn_compute.setEnabled(True)
@@ -1069,8 +1388,18 @@ class GEMWindow(QMainWindow):
         try:
             with open(path, 'r') as f:
                 cfg = json.load(f)
-            # Update params and sliders
-            for key, val in cfg.items():
+
+            if 'shed' in cfg and 'telescopes' in cfg:
+                shed_cfg = cfg['shed']
+                tel_cfgs = cfg['telescopes']
+            else:
+                # Legacy single-telescope flat config file: split the keys
+                # between shed-level and telescope-level based on defaults.
+                shed_cfg = {k: v for k, v in cfg.items() if k in SHED_DEFAULTS}
+                tel_cfg  = {k: v for k, v in cfg.items() if k in TELESCOPE_DEFAULTS}
+                tel_cfgs = [tel_cfg]
+
+            for key, val in shed_cfg.items():
                 if key == 'alt_min':
                     self.p[key] = val
                     self.sl_altmin.slider.setValue(int(val))
@@ -1080,8 +1409,15 @@ class GEMWindow(QMainWindow):
                     sl.slider.setValue(int(val / sl.scale))
                 else:
                     self.p[key] = val
-            self._update_alt_label()
+
+            for tel in list(self.telescopes):
+                self._remove_telescope(tel['id'], force=True)
+            for tcfg in tel_cfgs:
+                self._add_telescope(init=tcfg)
+
             self._draw_mount()
+            for tel in self.telescopes:
+                self._update_alt_label(tel)
             QMessageBox.information(self, "Config loaded",
                                     "Configuration loaded from:\n" + path)
         except Exception as e:
@@ -1089,10 +1425,13 @@ class GEMWindow(QMainWindow):
 
     def _save_config(self):
         import json
-        # Collect current values from all sliders
         for key, sl in self.sliders.items():
             self.p[key] = sl.value()
         self.p['alt_min'] = self.sl_altmin.value()
+        for tel in self.telescopes:
+            for key, sl in tel['sliders'].items():
+                tel['p'][key] = sl.value()
+
         path, _ = QFileDialog.getSaveFileName(
             self, "Save configuration", "",
             "JSON files (*.json);;All files (*)")
@@ -1100,9 +1439,14 @@ class GEMWindow(QMainWindow):
         if not path.endswith('.json'):
             path += '.json'
         try:
-            # Exclude internal/display-only keys
-            save_keys = [k for k in self.p if not k.startswith('_')]
-            cfg = {k: self.p[k] for k in save_keys}
+            shed_keys = [k for k in self.p if not k.startswith('_')]
+            cfg = dict(
+                shed=  {k: self.p[k] for k in shed_keys},
+                telescopes=[
+                    {k: v for k, v in tel['p'].items() if not k.startswith('_')}
+                    for tel in self.telescopes
+                ],
+            )
             with open(path, 'w') as f:
                 json.dump(cfg, f, indent=2)
             QMessageBox.information(self, "Config saved",
@@ -1114,7 +1458,7 @@ class GEMWindow(QMainWindow):
         from PyQt5.QtWidgets import QDialog, QVBoxLayout, QTextBrowser, QPushButton
         dlg = QDialog(self)
         dlg.setWindowTitle("AstroShed — User Manual")
-        dlg.resize(680, 620)
+        dlg.resize(680, 640)
         dlg.setStyleSheet("background:#12121e; color:#ccccee;")
         layout = QVBoxLayout(dlg)
         tb = QTextBrowser()
@@ -1137,34 +1481,57 @@ class GEMWindow(QMainWindow):
 
 <h1>AstroShed — Minimum Size Estimator</h1>
 <p>This tool computes the minimum dimensions of an observatory shed (or roll-off roof)
-needed to house a German Equatorial Mount (GEM) telescope, taking into account the full
-range of valid pointing positions, the local horizon profile, and the meridian flip limit.</p>
+needed to house one or more German Equatorial Mount (GEM) telescopes, taking into
+account the full range of valid pointing positions, the local horizon profile, and
+each mount's meridian flip limit.</p>
 
-<h2>Telescope orientation</h2>
+<h2>Shed vs. Telescope parameters</h2>
+<p>Parameters are split into two groups. <b>Shed</b> parameters (Site, Envelope
+quality, Wall positions, Shed orientation, and the Horizon panel) are shared by the
+whole site — there is only one latitude, one horizon and one building. <b>Telescope</b>
+parameters live inside each telescope's own colour-coded panel and are independent
+per instrument: its position, current pose, mount dimensions and tube dimensions.</p>
+
+<h2>Telescopes</h2>
+<p>Use <b>+ Add telescope</b> to add as many instruments as you like, each getting
+its own coloured panel; use <b>✕ Remove</b> on a panel to delete that telescope
+(at least one must remain). Every telescope's swept envelope and 3D model are drawn
+in its own colour so they're easy to tell apart in the 3D view.</p>
 <table>
   <tr><th>Parameter</th><th>Description</th></tr>
-  <tr><td><b>Hour angle (°)</b></td><td>Current HA of the telescope, −180 to +180°.
-      0 = meridian (south), +90 = west, −90 = east.</td></tr>
-  <tr><td><b>Declination (°)</b></td><td>Current Dec of the telescope, −180 to +180°
-      (full range to cover both normal and meridian-flipped orientations).</td></tr>
+  <tr><td><b>U / V (mm)</b></td><td>Pier position in the shed's own local frame
+      (not true compass coordinates): U runs along the shed's East-West wall
+      axis, V along its North-South wall axis. If you rotate the shed's
+      "Wall angle", telescopes keep their position relative to the walls.</td></tr>
+  <tr><td><b>Hour angle / Declination (°)</b></td><td>Current pose of this
+      telescope, shown live in the 3D view. HA: 0=meridian, +90=west, −90=east.
+      Dec covers the full ±180° range to include meridian-flipped orientations.</td></tr>
 </table>
-<p>The status bar below these sliders shows the current Altitude, Azimuth, horizon limit
-at that azimuth, and any CW-up warning.</p>
+<p>The status line below each telescope's pose sliders shows its current
+Altitude, Azimuth, horizon limit at that azimuth, and any CW-up warning.</p>
+
+<h2>Checking for telescope collisions</h2>
+<p>There is no automatic numeric collision check between telescopes — raw
+point-to-point distances between two swept envelopes are hard to interpret
+meaningfully. Instead, each telescope is drawn in its own colour (both its
+current 3D model and its full swept envelope point cloud); rotate and zoom
+the 3D view after computing the envelope and look for coloured regions that
+visually overlap. If two telescopes' clouds intersect, some combination of
+their pointing positions would bring them into contact.</p>
 
 <h2>Site</h2>
 <table>
   <tr><th>Parameter</th><th>Description</th></tr>
-  <tr><td><b>Latitude (°)</b></td><td>Observer latitude. Affects polar axis tilt and
-      the sky coverage calculation.</td></tr>
-  <tr><td><b>Pier height (mm)</b></td><td>Height of the top of the pier above the floor.
-      Directly sets the mount junction height.</td></tr>
-  <tr><td><b>Safety margin (mm)</b></td><td>Extra clearance added to all four walls and
-      used as a buffer around the point cloud envelope.</td></tr>
+  <tr><td><b>Latitude (°)</b></td><td>Observer latitude, shared by all
+      telescopes. Affects polar axis tilt and the sky coverage calculation.</td></tr>
+  <tr><td><b>Safety margin (mm)</b></td><td>Extra clearance added to all four
+      walls and used as a buffer around the combined point cloud envelope.</td></tr>
 </table>
 
 <h2>Horizon profile</h2>
-<p>Defines the minimum observable altitude at each azimuth. Poses below the horizon
-are excluded from the envelope calculation.</p>
+<p>Defines the minimum observable altitude at each azimuth, shared by all
+telescopes on the site. Poses below the horizon are excluded from the
+envelope calculation.</p>
 <table>
   <tr><th>Control</th><th>Description</th></tr>
   <tr><td><b>Flat min altitude (°)</b></td><td>Used when no horizon file is loaded.
@@ -1177,9 +1544,11 @@ are excluded from the envelope calculation.</p>
       horizon profile interactively.</td></tr>
 </table>
 
-<h2>Mount</h2>
+<h2>Mount (per telescope)</h2>
 <table>
   <tr><th>Parameter</th><th>Description</th></tr>
+  <tr><td><b>Pier height (mm)</b></td><td>Height of the top of this pier above
+      the floor. Directly sets this mount's junction height.</td></tr>
   <tr><td><b>Polar axis (mm)</b></td><td>Length of the polar (RA) axis arm from the
       pier top to the DEC axis junction.</td></tr>
   <tr><td><b>DEC arm (mm)</b></td><td>Length of the DEC axis arm from the junction
@@ -1205,25 +1574,39 @@ are excluded from the envelope calculation.</p>
 <h2>Envelope quality</h2>
 <table>
   <tr><th>Parameter</th><th>Description</th></tr>
-  <tr><td><b>HA samples</b></td><td>Number of hour angle steps in the sweep (12–72).
-      Higher = more accurate envelope but slower computation.</td></tr>
+  <tr><td><b>HA samples</b></td><td>Number of hour angle steps in the sweep (12–72),
+      shared by all telescopes. Higher = more accurate envelope but slower computation.</td></tr>
   <tr><td><b>Dec samples</b></td><td>Number of declination steps (12–48).</td></tr>
 </table>
 
 <h2>Wall positions</h2>
-<p>Extra offset (mm) added to each wall beyond the computed envelope + safety margin.
-Useful to model a real building where one wall may be further away than the minimum.
-The wall height is then recalculated for the actual wall position.</p>
+<p>Extra offset (mm) added to each wall beyond the computed combined envelope
++ safety margin. Useful to model a real building where one wall may be
+further away than the minimum. The wall height is then recalculated for the
+actual wall position.</p>
+
+<h2>Shed orientation</h2>
+<p><b>Wall angle (°)</b> — orientation of the shed's rectangular footprint
+relative to true North/East, clockwise-positive. At 0° the walls run exactly
+N-S/E-W. A non-zero angle rotates the shed's four walls around the site while
+each mount geometry itself stays correctly polar-aligned (a real polar axis
+must always point at the true pole, regardless of how the shed is built).
+Telescope positions (U/V) are defined relative to these walls, so they move
+together with the shed when this angle changes.</p>
 
 <h2>Wall height calculation</h2>
-<p>For each valid telescope pose, the tube is extended to 20 m along its optical axis.
-The intersection of this extended cylinder with each wall plane forms an ellipse.
-The <b>minimum Z</b> of all ellipse intersection points across all poses gives the
-required wall height — the lowest point through which the sky must remain visible.</p>
+<p>For each valid pose of every telescope, its tube is extended to 20 m along
+its optical axis. The intersection of this extended cylinder with each wall
+plane forms an ellipse. The <b>minimum Z</b> of all ellipse intersection
+points across all poses of all telescopes gives the required wall height —
+the lowest point through which the sky must remain visible for every
+instrument.</p>
 
 <h2>Configuration</h2>
-<p><b>⬆ Load config</b> / <b>⬇ Save config</b> — save and restore all parameters
-(except the horizon profile) as a JSON file.</p>
+<p><b>⬆ Load config</b> / <b>⬇ Save config</b> — save and restore the shed
+parameters and the full list of telescopes (except the horizon profile) as a
+JSON file. Older single-telescope configuration files are still readable and
+are imported as one telescope.</p>
 
 <h2>3D view navigation</h2>
 <table>
