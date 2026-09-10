@@ -43,7 +43,7 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGroupBox, QLabel, QSlider, QPushButton, QSizePolicy,
     QScrollArea, QFrame, QFileDialog, QMessageBox, QCheckBox,
-    QRadioButton, QButtonGroup
+    QRadioButton, QButtonGroup, QTabWidget, QSpinBox
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QPalette, QColor
@@ -82,7 +82,10 @@ TELESCOPE_DEFAULTS = dict(
     pier_h         = 1000,
     meridian_limit = 45,
     pa_len         = 280,
+    ra_axis_diam   = 96,    # polar/RA axis rod diameter (pier-to-junction arm)
     dec_arm        = 350,
+    dec_axis_diam  = 56,    # DEC axis rod diameter (junction-to-tube and
+                            # junction-to-counterweight arms share this rod)
     cw_shaft       = 495,
     cw_diam        = 250,
     cw_pos         = 65,
@@ -281,6 +284,8 @@ def build_mount_meshes(p, pier_xy=(0.,0.), color=None):
     mh  = float(p['pier_h']);  pa = float(p['pa_len']); da = float(p['dec_arm'])
     sl  = float(p['cw_shaft']); cd = float(p['cw_diam']); cp = float(p['cw_pos'])/100.
     tl  = float(p['tube_len']); td = float(p['tube_diam']); bal = float(p['balance'])
+    ra_r  = float(p.get('ra_axis_diam', 96.))/2.
+    dec_r = float(p.get('dec_axis_diam', 56.))/2.
     ha  = np.radians(float(p['pose_ha_deg']))
     dec = np.radians(float(p['pose_dec_deg']))
     px, py = float(pier_xy[0]), float(pier_xy[1])
@@ -299,9 +304,9 @@ def build_mount_meshes(p, pier_xy=(0.,0.), color=None):
 
     return [
         (make_cylinder([px,py,0],[px,py,mh], 55,20), '#888888', 1.0),
-        (make_cylinder([px,py,mh], J,        48,16), '#dd7722', 1.0),
-        (make_cylinder(J, dec_tip,       28,14), '#4488dd', 1.0),
-        (make_cylinder(J, cP,            28,14), '#4488dd', 1.0),
+        (make_cylinder([px,py,mh], J,        ra_r,16), '#dd7722', 1.0),
+        (make_cylinder(J, dec_tip,       dec_r,14), '#4488dd', 1.0),
+        (make_cylinder(J, cP,            dec_r,14), '#4488dd', 1.0),
         (make_cylinder(tR, tF,  td/2.,   32),    tube_color, 0.82),
         (pv.Cylinder(center=cwC, direction=-dA0,
                      radius=cd/2., height=cd*0.32,
@@ -671,6 +676,53 @@ def shed_wireframe(box):
     m=pv.PolyData(); m.points=pts; m.lines=np.array(lines)
     return m
 
+def build_wall_panel_mesh(x0, y0, x1, y1, height, thickness):
+    """A thin solid box representing one wall segment, from the floor up
+    to `height`, running between two arbitrary world points. Building it
+    from two endpoints (rather than assuming axis-aligned edges) means
+    this works correctly for a shed rotated at any wall angle."""
+    length = float(np.hypot(x1 - x0, y1 - y0))
+    if length < 1.:
+        return None
+    angle = np.degrees(np.arctan2(y1 - y0, x1 - x0))
+    panel = pv.Box(bounds=(-length/2., length/2., -thickness/2., thickness/2.,
+                           0., height))
+    panel.rotate_z(angle, point=(0., 0., 0.), inplace=True)
+    panel.translate(((x0+x1)/2., (y0+y1)/2., 0.), inplace=True)
+    return panel
+
+def build_floor_mesh(corners_xy, thickness):
+    """A thin solid slab matching the (possibly rotated) footprint
+    polygon exactly, extruded downward from the floor plane — not a
+    simple axis-aligned box, which would be the wrong shape/size for a
+    rotated shed."""
+    pts = np.array([[x, y, 0.] for x, y in corners_xy], float)
+    n = len(pts)
+    face = np.hstack([[n], list(range(n))])
+    poly = pv.PolyData(pts, faces=face)
+    return poly.extrude((0., 0., -thickness), capping=True)
+
+def build_shed_solid_meshes(box, wall_height, wall_thickness, floor_thickness):
+    """Solid wall panels (4) + a floor slab, in world coordinates, sized
+    to exactly match the shed's actual footprint — suitable for STL
+    export. This is distinct from shed_wireframe, which is edges only,
+    used for the live 3D view display."""
+    ang = box.get('wall_angle_deg', 0.0)
+    ex, wx, ny, sy = box['ex'], box['wx'], box['ny'], box['sy']
+    corners_uv = [(ex, ny), (wx, ny), (wx, sy), (ex, sy)]   # NE, NW, SW, SE
+    corners_xy = [to_world_xy(u, v, ang) for u, v in corners_uv]
+    edges = [(corners_xy[0], corners_xy[1]),   # north
+             (corners_xy[1], corners_xy[2]),   # west
+             (corners_xy[2], corners_xy[3]),   # south
+             (corners_xy[3], corners_xy[0])]   # east
+    walls = []
+    for (x0, y0), (x1, y1) in edges:
+        w = build_wall_panel_mesh(x0, y0, x1, y1, wall_height, wall_thickness)
+        if w is not None:
+            walls.append(w)
+    floor = build_floor_mesh(corners_xy, floor_thickness)
+    return walls, floor
+
 # ─────────────────────────────────────────────────────────────────
 # Horizon plot widget — interactive matplotlib canvas
 # Click and drag to sculpt the horizon profile directly
@@ -839,6 +891,188 @@ class HorizonCanvas(FigureCanvas):
     def update_profile(self, horizon, alt_min_flat):
         # Called externally (file load, flat reset, slider change)
         self.set_horizon(horizon)
+
+# ─────────────────────────────────────────────────────────────────
+# 2D top-down footprint view
+# ─────────────────────────────────────────────────────────────────
+FOOTPRINT_DARK_COLORS = dict(
+    fig_bg='#0e0e1a', ax_bg='#0a0a18', text='#888888', grid='#1a1a33',
+    spine='#333355', wall='#44ee66', wall_fill='#44ee66', dim='#aaffaa',
+    compass='#ff8844', title='#aaffaa', marker_edge='white', label_bg='#0a0a18',
+)
+FOOTPRINT_LIGHT_COLORS = dict(
+    fig_bg='white', ax_bg='white', text='#333333', grid='#cccccc',
+    spine='#888888', wall='#228833', wall_fill='#228833', dim='#116622',
+    compass='#cc5500', title='#116622', marker_edge='black', label_bg='white',
+)
+
+class FootprintCanvas(FigureCanvas):
+    """Read-only top-down (bird's-eye) view of the shed footprint. Two
+    reference frames are supported, chosen externally and passed to
+    redraw(): 'compass' (true North/East — the shed rectangle is drawn
+    rotated if the wall angle is non-zero) and 'shed' (wall-aligned —
+    the shed rectangle is always axis-aligned; true North is shown via a
+    small rotated compass arrow instead). Both use a plain, axes-aligned
+    cartesian grid; only the content's orientation changes between modes.
+    Shows pier-to-wall distance arrows and overall E-W/N-S dimensions,
+    mirroring the equivalent annotations in the 3D view. The drawing logic
+    is shared between the on-screen (dark) canvas and file export (which
+    can use a separate light/white colour scheme), via _draw_content, so
+    the exported image can never visually drift from what's on screen."""
+    def __init__(self, parent=None):
+        self.fig = Figure(figsize=(4.0, 3.5), facecolor=FOOTPRINT_DARK_COLORS['fig_bg'])
+        super().__init__(self.fig)
+        self.setParent(parent)
+        self.ax = self.fig.add_subplot(111)
+        self._last_args = None   # (box, cloud_by_tel, telescopes, frame, grid_spacing)
+        self._style_axes(self.ax, 'compass', FOOTPRINT_DARK_COLORS, None)
+        self.fig.tight_layout(pad=0.8)
+
+    def _style_axes(self, ax, frame, colors, grid_spacing):
+        ax.set_facecolor(colors['ax_bg'])
+        ax.tick_params(colors=colors['text'], labelsize=8)
+        for sp in ax.spines.values():
+            sp.set_color(colors['spine'])
+        if frame == 'shed':
+            ax.set_xlabel('U — shed-local E/W (mm)', color=colors['text'], fontsize=8)
+            ax.set_ylabel('V — shed-local N/S (mm)', color=colors['text'], fontsize=8)
+        else:
+            ax.set_xlabel('East (mm)', color=colors['text'], fontsize=8)
+            ax.set_ylabel('North (mm)', color=colors['text'], fontsize=8)
+        ax.grid(True, color=colors['grid'], linewidth=0.5)
+        ax.set_aspect('equal', adjustable='datalim')
+        if grid_spacing:
+            from matplotlib.ticker import MultipleLocator
+            ax.xaxis.set_major_locator(MultipleLocator(grid_spacing))
+            ax.yaxis.set_major_locator(MultipleLocator(grid_spacing))
+        # Fine grid spacing on a large footprint produces many x-tick labels
+        # that collide if left horizontal; rotating them keeps them legible.
+        # tick_params (rather than mutating tick Text objects directly) is
+        # used because it survives the later relim()/autoscale_view() call,
+        # which regenerates the actual tick labels.
+        ax.tick_params(axis='x', labelrotation=45)
+
+    def _draw_content(self, fig, ax, box, cloud_by_tel, telescopes, frame,
+                      grid_spacing, colors):
+        fig.set_facecolor(colors['fig_bg'])
+        ax.clear()
+        self._style_axes(ax, frame, colors, grid_spacing)
+
+        if not box:
+            ax.text(0.5, 0.5, "Compute envelope to see the footprint",
+                    ha='center', va='center', color=colors['text'],
+                    transform=ax.transAxes, fontsize=10)
+            return
+
+        ang = box.get('wall_angle_deg', 0.0)
+        ex, wx, ny, sy = box['ex'], box['wx'], box['ny'], box['sy']
+
+        def cloud_to_frame(x, y):
+            return to_local_xy(x, y, ang) if frame == 'shed' else (x, y)
+        def pt_to_frame(u, v):
+            return (u, v) if frame == 'shed' else to_world_xy(u, v, ang)
+
+        # Wall rectangle: naturally axis-aligned in shed-local (u,v);
+        # rotated by the wall angle when drawn in the compass frame.
+        corners_uv = [(ex, ny), (wx, ny), (wx, sy), (ex, sy), (ex, ny)]
+        corners_xy = [pt_to_frame(u, v) for u, v in corners_uv]
+        xs, ys = zip(*corners_xy)
+        ax.plot(xs, ys, color=colors['wall'], linewidth=2, zorder=5)
+        ax.fill(xs, ys, color=colors['wall_fill'], alpha=0.05, zorder=1)
+
+        # Point-cloud footprint (top-down shadow) per telescope
+        for tel in telescopes:
+            cloud = cloud_by_tel.get(tel['id'])
+            if cloud is None or len(cloud) == 0:
+                continue
+            cx, cy = cloud_to_frame(cloud[:,0], cloud[:,1])
+            ax.scatter(cx, cy, s=2, color=tel['color'], alpha=0.15,
+                      edgecolors='none', zorder=2)
+
+        # Pier markers, labels, and pier-to-wall distance arrows
+        for tel in telescopes:
+            pier_u = float(tel['p']['pier_u']); pier_v = float(tel['p']['pier_v'])
+            px, py = pt_to_frame(pier_u, pier_v)
+            ax.scatter([px], [py], s=90, color=tel['color'], marker='o',
+                      edgecolors=colors['marker_edge'], linewidths=1.0, zorder=6)
+            ax.annotate("T{}".format(tel['id']), (px, py),
+                       textcoords='offset points', xytext=(6, 6),
+                       fontsize=8, color=tel['color'], fontweight='bold', zorder=6)
+
+            for wname, wall_pt_uv, dist in [
+                ('N', (pier_u, ny), ny - pier_v),
+                ('S', (pier_u, sy), pier_v - sy),
+                ('E', (ex, pier_v), ex - pier_u),
+                ('W', (wx, pier_v), pier_u - wx),
+            ]:
+                if dist <= 1.:
+                    continue
+                wpx, wpy = pt_to_frame(*wall_pt_uv)
+                ax.annotate('', xy=(wpx, wpy), xytext=(px, py),
+                           arrowprops=dict(arrowstyle='-|>', color=tel['color'],
+                                          lw=1.0, alpha=0.85), zorder=4)
+                midx, midy = (px+wpx)/2., (py+wpy)/2.
+                ax.text(midx, midy, "{:.0f}".format(dist), fontsize=6,
+                       color=tel['color'], ha='center', va='center', zorder=6,
+                       bbox=dict(boxstyle='round,pad=0.12', fc=colors['label_bg'],
+                                ec='none', alpha=0.75))
+
+        # Overall dimension lines (E-W, N-S), offset outside the rectangle
+        off = max(200., 0.06 * max(box['ew'], box['ns']))
+        ew_a, ew_b = pt_to_frame(wx, sy - off), pt_to_frame(ex, sy - off)
+        ns_a, ns_b = pt_to_frame(ex + off, sy), pt_to_frame(ex + off, ny)
+        ax.annotate('', xy=ew_b, xytext=ew_a,
+                   arrowprops=dict(arrowstyle='<->', color=colors['dim'], lw=1.2), zorder=5)
+        ax.text((ew_a[0]+ew_b[0])/2., (ew_a[1]+ew_b[1])/2.,
+               "E-W: {:.2f}m".format(box['ew']/1000), fontsize=8,
+               color=colors['dim'], ha='center', va='top', zorder=6)
+        ax.annotate('', xy=ns_b, xytext=ns_a,
+                   arrowprops=dict(arrowstyle='<->', color=colors['dim'], lw=1.2), zorder=5)
+        ax.text((ns_a[0]+ns_b[0])/2., (ns_a[1]+ns_b[1])/2.,
+               "N-S: {:.2f}m".format(box['ns']/1000), fontsize=8,
+               color=colors['dim'], ha='left', va='center', zorder=6)
+
+        ax.set_title("E-W: {:.2f} m   N-S: {:.2f} m   H: {:.2f} m".format(
+            box['ew']/1000, box['ns']/1000, box.get('h', 0)/1000),
+            color=colors['title'], fontsize=9)
+
+        # Compass rose: trivial (points straight up) in compass frame;
+        # rotated in shed frame to show which way true North actually is.
+        ax.relim(); ax.autoscale_view()
+        xlim = ax.get_xlim(); ylim = ax.get_ylim()
+        nx, nvy = to_local_xy(0., 1., ang) if frame == 'shed' else (0., 1.)
+        arrow_len = 0.08 * (ylim[1] - ylim[0])
+        ax0 = xlim[0] + 0.08*(xlim[1]-xlim[0])
+        ay0 = ylim[1] - 0.18*(ylim[1]-ylim[0])
+        ax.annotate('', xy=(ax0+nx*arrow_len, ay0+nvy*arrow_len), xytext=(ax0, ay0),
+                   arrowprops=dict(arrowstyle='-|>', color=colors['compass'], lw=1.5), zorder=7)
+        ax.text(ax0+nx*arrow_len*1.4, ay0+nvy*arrow_len*1.4, 'N',
+               color=colors['compass'], fontsize=9, fontweight='bold',
+               ha='center', va='center', zorder=7)
+
+    def redraw(self, box, cloud_by_tel, telescopes, frame='compass', grid_spacing=None):
+        self._last_args = (box, cloud_by_tel, telescopes, frame, grid_spacing)
+        self._draw_content(self.fig, self.ax, box, cloud_by_tel, telescopes,
+                           frame, grid_spacing, FOOTPRINT_DARK_COLORS)
+        self.fig.tight_layout(pad=0.8)
+        self.draw()
+
+    def export(self, path, white_bg=True, dpi=200):
+        """Render the last-drawn content fresh into a standalone Figure
+        (never touching the live on-screen canvas) and save it to path.
+        Returns False if nothing has been drawn yet."""
+        if self._last_args is None:
+            return False
+        box, cloud_by_tel, telescopes, frame, grid_spacing = self._last_args
+        colors = FOOTPRINT_LIGHT_COLORS if white_bg else FOOTPRINT_DARK_COLORS
+        export_fig = Figure(figsize=self.fig.get_size_inches() * 1.6,
+                            facecolor=colors['fig_bg'])
+        export_ax = export_fig.add_subplot(111)
+        self._draw_content(export_fig, export_ax, box, cloud_by_tel, telescopes,
+                           frame, grid_spacing, colors)
+        export_fig.tight_layout(pad=1.0)
+        export_fig.savefig(path, dpi=dpi, facecolor=export_fig.get_facecolor())
+        return True
 
 # ─────────────────────────────────────────────────────────────────
 # Background worker
@@ -1161,12 +1395,121 @@ class GEMWindow(QMainWindow):
 
         root.addWidget(panel)
 
-        # ── 3D view ────────────────────────────────────────────
+        # ── Main view: tabbed 3D / 2D footprint ────────────────
+        self.view_tabs = QTabWidget()
+        self.view_tabs.setStyleSheet("""
+            QTabWidget::pane { border: none; background:#0a0a18; }
+            QTabBar::tab { background:#1a1a2a; color:#aaaacc; padding:6px 16px;
+                           font-size:11px; }
+            QTabBar::tab:selected { background:#22243a; color:#ffffff; }
+            QTabBar::tab:hover { background:#26284a; }
+        """)
+
         self.vtk_widget = QtInteractor(self)
         self.vtk_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        right_layout.addWidget(self.vtk_widget, stretch=1)
 
-        # ── Horizon panel (below 3D view) ──────────────────────
+        view3d_tab = QWidget()
+        view3d_layout = QVBoxLayout(view3d_tab)
+        view3d_layout.setContentsMargins(4, 4, 4, 4)
+        view3d_layout.setSpacing(4)
+
+        stl_row = QHBoxLayout()
+        scale_label = QLabel("Scale 1:")
+        scale_label.setStyleSheet("color:#aaaacc; font-size:11px;")
+        stl_row.addWidget(scale_label)
+        self.sb_stl_scale = QSpinBox()
+        self.sb_stl_scale.setRange(1, 500)
+        self.sb_stl_scale.setValue(20)
+        self.sb_stl_scale.setStyleSheet(
+            "QSpinBox{background:#1a1a2a;color:#ffffff;font-size:11px;"
+            "padding:2px 4px;border:1px solid #334;border-radius:3px;}")
+        stl_row.addWidget(self.sb_stl_scale)
+        stl_row.addSpacing(10)
+
+        wallt_label = QLabel("Wall/floor thickness (mm, model scale):")
+        wallt_label.setStyleSheet("color:#aaaacc; font-size:11px;")
+        stl_row.addWidget(wallt_label)
+        self.sb_stl_wall_thickness = QSpinBox()
+        self.sb_stl_wall_thickness.setRange(1, 100)
+        self.sb_stl_wall_thickness.setValue(3)
+        self.sb_stl_wall_thickness.setStyleSheet(
+            "QSpinBox{background:#1a1a2a;color:#ffffff;font-size:11px;"
+            "padding:2px 4px;border:1px solid #334;border-radius:3px;}")
+        stl_row.addWidget(self.sb_stl_wall_thickness)
+        stl_row.addStretch()
+
+        self.btn_export_stl = QPushButton("\U0001F5A8 Export 3D model (STL)\u2026")
+        self.btn_export_stl.setStyleSheet(
+            "QPushButton{background:#223322;color:#aaffaa;font-size:11px;"
+            "padding:5px 10px;border-radius:4px;border:none;}"
+            "QPushButton:hover{background:#335533;}")
+        self.btn_export_stl.clicked.connect(self._export_stl)
+        stl_row.addWidget(self.btn_export_stl)
+        view3d_layout.addLayout(stl_row)
+
+        view3d_layout.addWidget(self.vtk_widget, stretch=1)
+        self.view_tabs.addTab(view3d_tab, "3D View")
+
+        footprint_tab = QWidget()
+        footprint_layout = QVBoxLayout(footprint_tab)
+        footprint_layout.setContentsMargins(4, 4, 4, 4)
+        footprint_layout.setSpacing(4)
+
+        frame_row = QHBoxLayout()
+        frame_label = QLabel("Reference frame:")
+        frame_label.setStyleSheet("color:#aaaacc; font-size:11px;")
+        frame_row.addWidget(frame_label)
+        self.footprint_frame_group = QButtonGroup(footprint_tab)
+        self.rb_frame_compass = QRadioButton("True N/E (compass)")
+        self.rb_frame_shed    = QRadioButton("Wall-aligned (shed-local)")
+        for rb in (self.rb_frame_compass, self.rb_frame_shed):
+            rb.setStyleSheet("color:#cccccc; font-size:11px;")
+        self.rb_frame_compass.setChecked(True)
+        self.footprint_frame_group.addButton(self.rb_frame_compass, 0)
+        self.footprint_frame_group.addButton(self.rb_frame_shed, 1)
+        self.footprint_frame_group.buttonToggled.connect(self._on_footprint_frame_changed)
+        frame_row.addWidget(self.rb_frame_compass)
+        frame_row.addWidget(self.rb_frame_shed)
+        frame_row.addStretch()
+        footprint_layout.addLayout(frame_row)
+
+        export_row = QHBoxLayout()
+        grid_label = QLabel("Grid spacing (mm):")
+        grid_label.setStyleSheet("color:#aaaacc; font-size:11px;")
+        export_row.addWidget(grid_label)
+        self.sb_grid_spacing = QSpinBox()
+        self.sb_grid_spacing.setRange(50, 5000)
+        self.sb_grid_spacing.setSingleStep(50)
+        self.sb_grid_spacing.setValue(500)
+        self.sb_grid_spacing.setStyleSheet(
+            "QSpinBox{background:#1a1a2a;color:#ffffff;font-size:11px;"
+            "padding:2px 4px;border:1px solid #334;border-radius:3px;}")
+        self.sb_grid_spacing.valueChanged.connect(self._on_footprint_grid_changed)
+        export_row.addWidget(self.sb_grid_spacing)
+        export_row.addSpacing(12)
+
+        self.chk_footprint_white_bg = QCheckBox("White background for export")
+        self.chk_footprint_white_bg.setChecked(True)
+        self.chk_footprint_white_bg.setStyleSheet("color:#cccccc; font-size:11px;")
+        export_row.addWidget(self.chk_footprint_white_bg)
+        export_row.addStretch()
+
+        self.btn_save_footprint = QPushButton("\U0001F4BE Save image\u2026")
+        self.btn_save_footprint.setStyleSheet(
+            "QPushButton{background:#223322;color:#aaffaa;font-size:11px;"
+            "padding:5px 10px;border-radius:4px;border:none;}"
+            "QPushButton:hover{background:#335533;}")
+        self.btn_save_footprint.clicked.connect(self._save_footprint_image)
+        export_row.addWidget(self.btn_save_footprint)
+        footprint_layout.addLayout(export_row)
+
+        self.footprint_canvas = FootprintCanvas()
+        footprint_layout.addWidget(self.footprint_canvas, stretch=1)
+        self.view_tabs.addTab(footprint_tab, "2D Footprint")
+
+        right_layout.addWidget(self.view_tabs, stretch=1)
+
+        # ── Horizon panel (below main view) ─────────────────────
         BTN = ("QPushButton{{background:{bg};color:{fg};font-size:11px;"
                "padding:5px;border-radius:3px;border:none;}}"
                "QPushButton:hover{{background:{hov};}}")
@@ -1271,7 +1614,9 @@ class GEMWindow(QMainWindow):
         sub("Mount", [
             ('pier_h',         'Pier height (mm)',   400,1800, p['pier_h'],         0, 1.0),
             ('pa_len',         'Polar axis (mm)',     150, 500, p['pa_len'],         0, 1.0),
+            ('ra_axis_diam',   'RA axis diam (mm)',    20, 150, p['ra_axis_diam'],   0, 1.0),
             ('dec_arm',        'DEC arm (mm)',         50, 600, p['dec_arm'],         0, 1.0),
+            ('dec_axis_diam',  'DEC axis diam (mm)',   15, 120, p['dec_axis_diam'],  0, 1.0),
             ('cw_shaft',       'CW shaft (mm)',       200, 800, p['cw_shaft'],        0, 1.0),
             ('cw_diam',        'CW diameter (mm)',     80, 350, p['cw_diam'],         0, 1.0),
             ('cw_pos',         'CW position (%)',      10,  95, p['cw_pos'],          0, 1.0),
@@ -1318,7 +1663,40 @@ class GEMWindow(QMainWindow):
             self._init_mount_for(tel)
         if hasattr(self, 'hz_canvas'):
             self._update_sky_markers()
+        self._renumber_telescopes()
         return tel
+
+    def _renumber_telescopes(self):
+        """Both the displayed panel title AND the colour used everywhere
+        (3D tube/CW, point-cloud, wall arrows, horizon overlay, sky
+        marker) are now tied to on-screen POSITION, not the internal id
+        (which stays stable, never recycled, only as a dict key for
+        cloud_by_tel/pose tracking). Without this, removing an early
+        telescope and adding a new one could leave a telescope's title
+        and its actual rendered colour out of sync with each other."""
+        for i, tel in enumerate(self.telescopes):
+            tel['group'].setTitle("\u25cf  Telescope {}".format(i + 1))
+            new_color = TELESCOPE_COLORS[i % len(TELESCOPE_COLORS)]
+            if tel['color'] != new_color:
+                tel['color'] = new_color
+                if hasattr(self, 'vtk_widget'):
+                    self._refresh_mount_actors(tel)
+        if hasattr(self, 'hz_canvas'):
+            self._update_sky_markers()
+        self._redraw_footprint_canvas()
+
+    def _refresh_mount_actors(self, tel):
+        """Fully recreate this telescope's 3D actors (rather than just
+        updating point positions, which is what _draw_mount_for does for
+        performance) — needed when its colour itself has changed, since
+        VTK actors don't pick up a new colour from a mesh-points update."""
+        for a in tel.get('pose_actors', []):
+            if a:
+                try: self.vtk_widget.remove_actor(a)
+                except Exception: pass
+        tel['mount_meshes'] = []
+        tel['pose_actors']  = []
+        self._init_mount_for(tel)
 
     def _remove_telescope(self, tid, force=False):
         if not force and len(self.telescopes) <= 1:
@@ -1338,6 +1716,7 @@ class GEMWindow(QMainWindow):
         tel['group'].deleteLater()
         if hasattr(self, 'hz_canvas'):
             self._update_sky_markers()
+        self._renumber_telescopes()
 
     # ── Scene setup ───────────────────────────────────────────
     def _setup_scene(self):
@@ -1439,17 +1818,7 @@ class GEMWindow(QMainWindow):
         if box:
             ang = box.get('wall_angle_deg', 0.0)
             sizing_mode = box.get('sizing_mode', 'footprint_first')
-
-            if sizing_mode == 'height_first':
-                # Height is exactly the user's fixed choice already; the
-                # small +/- adjustment only applies in the other mode.
-                eff_h  = box['h']
-                adjust = 0.0
-            else:
-                # Simple manual adjustment (+/- mm) around the computed
-                # height, e.g. to shave some height off for practical reasons.
-                adjust = float(self.sl_height_adjust.value())
-                eff_h  = box['h'] + adjust
+            eff_h, adjust = self._effective_wall_height(box)
 
             box_display = dict(box); box_display['hz'] = eff_h
             a = pl.add_mesh(shed_wireframe(box_display),color='#44ee66',line_width=2)
@@ -1585,6 +1954,7 @@ class GEMWindow(QMainWindow):
             self.hz_canvas.set_overlays(overlays)
         else:
             self.hz_canvas.set_overlays([])
+        self._redraw_footprint_canvas()
         pl.render()
 
     # ── Horizon ───────────────────────────────────────────────
@@ -1679,6 +2049,111 @@ class GEMWindow(QMainWindow):
             markers.append((tel['color'], az, alt, "T{}".format(tel['id'])))
         self.hz_canvas.set_markers(markers)
 
+    def _effective_wall_height(self, box):
+        """Returns (eff_h, adjust): the wall height actually shown/used —
+        exactly the user's fixed choice in Height->Footprint mode, or the
+        computed minimum plus the small +/- slider in Footprint->Height
+        mode. Shared by the 3D view, results text, and STL export so they
+        never disagree with each other."""
+        sizing_mode = box.get('sizing_mode', 'footprint_first')
+        if sizing_mode == 'height_first':
+            return box['h'], 0.0
+        adjust = float(self.sl_height_adjust.value())
+        return box['h'] + adjust, adjust
+
+    def _export_stl(self):
+        if self.box is None:
+            QMessageBox.information(self, "Nothing to export",
+                                    "Compute the envelope first.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export 3D model", "", "STL files (*.stl);;All files (*)")
+        if not path:
+            return
+        if not path.lower().endswith('.stl'):
+            path += '.stl'
+
+        try:
+            scale = float(self.sb_stl_scale.value())              # 1:N
+            thickness_model = float(self.sb_stl_wall_thickness.value())
+            thickness_real  = thickness_model * scale   # so it prints at
+                                                          # exactly thickness_model
+                                                          # after scaling down
+            eff_h, _ = self._effective_wall_height(self.box)
+
+            walls, floor = build_shed_solid_meshes(
+                self.box, eff_h, thickness_real, thickness_real)
+
+            combined = pv.PolyData()
+            for m in walls + [floor]:
+                combined = combined.merge(m.extract_surface(algorithm='dataset_surface'))
+            n_parts = len(walls) + 1
+            for tel in self.telescopes:
+                for mesh in tel.get('mount_meshes', []):
+                    if mesh is None:
+                        continue
+                    combined = combined.merge(mesh)
+                    n_parts += 1
+
+            if combined.n_points == 0:
+                QMessageBox.information(self, "Nothing to export",
+                                        "Compute the envelope first.")
+                return
+
+            combined.points *= (1.0 / scale)
+            combined.save(path)
+            b = combined.bounds
+            size_mm = (round(b[1]-b[0],1), round(b[3]-b[2],1), round(b[5]-b[4],1))
+            QMessageBox.information(
+                self, "Exported",
+                "3D model saved to:\n{}\n\n{} parts merged, {} points.\n"
+                "Printed size (X,Y,Z): {} mm — check this fits your printer bed.".format(
+                    path, n_parts, combined.n_points, size_mm))
+        except Exception as e:
+            QMessageBox.warning(self, "Export error", str(e))
+
+    def _redraw_footprint_canvas(self):
+        if not hasattr(self, 'footprint_canvas'):
+            return
+        frame = 'shed' if self.rb_frame_shed.isChecked() else 'compass'
+        spacing = self.sb_grid_spacing.value()
+        self.footprint_canvas.redraw(self.box, self.cloud_by_tel, self.telescopes,
+                                     frame, spacing)
+
+    def _on_footprint_frame_changed(self, button, checked):
+        if not checked:
+            return
+        self._redraw_footprint_canvas()
+
+    def _on_footprint_grid_changed(self, val):
+        self._redraw_footprint_canvas()
+
+    def _save_footprint_image(self):
+        if self.box is None:
+            QMessageBox.information(self, "Nothing to save",
+                                    "Compute the envelope first.")
+            return
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self, "Save 2D footprint", "",
+            "PNG image (*.png);;PDF document (*.pdf);;SVG image (*.svg)")
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            ext_map = {'PNG image (*.png)': '.png', 'PDF document (*.pdf)': '.pdf',
+                      'SVG image (*.svg)': '.svg'}
+            path += ext_map.get(selected_filter, '.png')
+        white_bg = self.chk_footprint_white_bg.isChecked()
+        try:
+            ok = self.footprint_canvas.export(path, white_bg=white_bg, dpi=200)
+            if ok:
+                QMessageBox.information(self, "Saved",
+                                        "2D footprint saved to:\n" + path)
+            else:
+                QMessageBox.information(self, "Nothing to save",
+                                        "Compute the envelope first.")
+        except Exception as e:
+            QMessageBox.warning(self, "Save error", str(e))
+
     def _on_pose_change(self, tid, val):
         tel = self._get_tel(tid)
         if tel is None: return
@@ -1695,6 +2170,7 @@ class GEMWindow(QMainWindow):
         if key in ('pier_u', 'pier_v'):
             # Position moved: refresh this telescope's 3D mount immediately.
             self._draw_mount_for(tel)
+            self._redraw_footprint_canvas()
 
     def _on_shed_param_change(self, key, val):
         self.p[key] = val
@@ -1702,6 +2178,7 @@ class GEMWindow(QMainWindow):
             # Telescope positions are defined in the shed-local frame, so
             # rotating the shed moves every telescope's world position too.
             self._draw_mount()
+            self._redraw_footprint_canvas()
         if key == 'lat_deg':
             # Alt/Az of every telescope's current pose depends on latitude.
             self._update_sky_markers()
@@ -1785,6 +2262,9 @@ class GEMWindow(QMainWindow):
 
             for tel in list(self.telescopes):
                 self._remove_telescope(tel['id'], force=True)
+            self.next_tel_id = 1   # so colours/ids restart cleanly on load,
+                                   # matching the on-screen "Telescope 1, 2..."
+                                   # order rather than continuing a stale count
             for tcfg in tel_cfgs:
                 self._add_telescope(init=tcfg)
 
@@ -2013,6 +2493,53 @@ are imported as one telescope.</p>
   <tr><td><b>Right drag / scroll</b></td><td>Zoom</td></tr>
   <tr><td><b>Middle drag</b></td><td>Pan</td></tr>
 </table>
+
+<h2>2D Footprint tab</h2>
+<p>A locked, top-down (bird's-eye) view of the shed footprint alongside the
+3D view — easier to read exact positions and distances from than orbiting
+the 3D camera to look straight down. Shows the wall rectangle, each
+telescope's pier (coloured dot) and a faint top-down shadow of its swept
+envelope, and a small orange compass arrow pointing to true North.</p>
+<table>
+  <tr><th>Reference frame</th><th>Description</th></tr>
+  <tr><td><b>True N/E (compass)</b></td><td>Grid axes are true East/North.
+      The shed rectangle is drawn rotated whenever the "Wall angle" is
+      non-zero, matching its real compass orientation.</td></tr>
+  <tr><td><b>Wall-aligned (shed-local)</b></td><td>Grid axes are the shed's
+      own U/V directions. The shed rectangle is always drawn axis-aligned,
+      regardless of "Wall angle"; the compass arrow rotates instead to show
+      where true North actually points.</td></tr>
+</table>
+<p>Both modes use a plain, axes-aligned grid — only the shed's drawn
+orientation (and the compass arrow) changes between the two.</p>
+
+<h2>3D model export (STL)</h2>
+<p>Exports a 3D-printable model — the telescope mounts at their current
+poses, plus solid shed walls and a floor slab — from the "Export 3D model
+(STL)…" button above the 3D view. Unlike the on-screen 3D view, the walls
+are exported as actual solid panels (not just wireframe edges), sized to
+the exact footprint and current wall height. Swept-envelope point clouds
+are never included; STL is a solid-surface format and points aren't
+meaningful geometry to it.</p>
+<table>
+  <tr><th>Control</th><th>Description</th></tr>
+  <tr><td><b>Scale 1:N</b></td><td>The shed is real-world sized (metres);
+      this divides every dimension by N before saving so the result fits a
+      normal print bed. E.g. a 4.5 m shed at 1:20 becomes ~225 mm.</td></tr>
+  <tr><td><b>Wall/floor thickness (mm, model scale)</b></td><td>How thick the
+      exported wall and floor panels should be, specified in the
+      <i>printed</i> model's own millimetres (after scaling) — not the
+      real-world shed's wall thickness.</td></tr>
+</table>
+<p>The exported file merges every part (walls, floor, every telescope's
+pier/arms/tube/counterweight) into a single STL. Parts aren't fused into
+one watertight body — they're just positioned correctly relative to each
+other — which is normal for a multi-part STL and something slicers handle
+fine, though you may want to run it through your slicer's mesh-repair pass
+first if your software is picky about strict manifold geometry.</p>
+<p>Each telescope's <b>RA axis diameter</b> and <b>DEC axis diameter</b>
+(in the Mount section) directly control how thick those rods print — worth
+increasing from the defaults if thin axle rods break or warp when printed.</p>
         """)
         layout.addWidget(tb)
         close_btn = QPushButton("Close")
