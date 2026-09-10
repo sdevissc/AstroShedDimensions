@@ -690,6 +690,7 @@ class HorizonCanvas(FigureCanvas):
         self.horizon   = None   # reference to the HorizonProfile
         self._dragging = False
         self._overlays = []     # list of (color, az_array, alt_array, label)
+        self._markers  = []     # list of (color, az, alt, label) - current pose per telescope
         self._ensure_editable_grid()   # 1° resolution editable grid
 
         # Connect matplotlib mouse events
@@ -789,6 +790,13 @@ class HorizonCanvas(FigureCanvas):
         self._overlays = list(overlays)
         self._redraw()
 
+    def set_markers(self, markers):
+        """markers: list of (color, az, alt, label) — each telescope's
+        current live pose, plotted as a point on the chart. Pass [] to
+        clear."""
+        self._markers = list(markers)
+        self._redraw()
+
     def _redraw(self):
         self.ax.clear()
         self._style_axes()
@@ -809,6 +817,15 @@ class HorizonCanvas(FigureCanvas):
             self.ax.legend(loc='upper right', fontsize=6, framealpha=0.6,
                            facecolor='#0e0e1a', labelcolor='#cccccc',
                            edgecolor='#333355')
+
+        # Current-pose marker per telescope
+        for color, az, alt, label in self._markers:
+            alt_c = float(np.clip(alt, 0., 90.))
+            self.ax.scatter([az], [alt_c], color=color, s=60, marker='*',
+                            edgecolors='white', linewidths=0.6, zorder=6)
+            txt = "{} ({:.0f}\u00b0)".format(label, alt) if alt < 0 else label
+            self.ax.annotate(txt, (az, alt_c), textcoords='offset points',
+                             xytext=(4, 4), fontsize=7, color=color, zorder=6)
 
         # Current alt readout line at dragging position (if dragging)
         self.ax.set_xlim(0, 360)
@@ -1299,6 +1316,8 @@ class GEMWindow(QMainWindow):
         self._update_alt_label(tel)
         if hasattr(self, 'vtk_widget'):
             self._init_mount_for(tel)
+        if hasattr(self, 'hz_canvas'):
+            self._update_sky_markers()
         return tel
 
     def _remove_telescope(self, tid, force=False):
@@ -1317,6 +1336,8 @@ class GEMWindow(QMainWindow):
         self.cloud_by_tel.pop(tid, None)
         tel['group'].setParent(None)
         tel['group'].deleteLater()
+        if hasattr(self, 'hz_canvas'):
+            self._update_sky_markers()
 
     # ── Scene setup ───────────────────────────────────────────
     def _setup_scene(self):
@@ -1647,6 +1668,17 @@ class GEMWindow(QMainWindow):
             "Alt:{:+.1f}°  Az:{:.1f}°  Hz:{:.1f}°{}{}".format(
                 alt, az, min_alt, warn, cw_str))
 
+    def _update_sky_markers(self):
+        markers = []
+        lat = float(self.p['lat_deg'])
+        for tel in self.telescopes:
+            ha  = float(tel['p']['pose_ha_deg'])
+            dec = float(tel['p']['pose_dec_deg'])
+            alt = compute_altitude(ha, dec, lat)
+            az  = compute_azimuth(ha, dec, lat)
+            markers.append((tel['color'], az, alt, "T{}".format(tel['id'])))
+        self.hz_canvas.set_markers(markers)
+
     def _on_pose_change(self, tid, val):
         tel = self._get_tel(tid)
         if tel is None: return
@@ -1654,6 +1686,7 @@ class GEMWindow(QMainWindow):
         tel['p']['pose_dec_deg'] = tel['sliders']['pose_dec_deg'].value()
         self._update_alt_label(tel)
         self._draw_mount_for(tel)
+        self._update_sky_markers()
 
     def _on_tel_param_change(self, tid, key, val):
         tel = self._get_tel(tid)
@@ -1669,6 +1702,9 @@ class GEMWindow(QMainWindow):
             # Telescope positions are defined in the shed-local frame, so
             # rotating the shed moves every telescope's world position too.
             self._draw_mount()
+        if key == 'lat_deg':
+            # Alt/Az of every telescope's current pose depends on latitude.
+            self._update_sky_markers()
 
     def _on_height_adjust_changed(self, val):
         self._draw_envelope()
