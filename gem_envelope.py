@@ -42,7 +42,8 @@ import numpy as np
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGroupBox, QLabel, QSlider, QPushButton, QSizePolicy,
-    QScrollArea, QFrame, QFileDialog, QMessageBox
+    QScrollArea, QFrame, QFileDialog, QMessageBox, QCheckBox,
+    QRadioButton, QButtonGroup
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QPalette, QColor
@@ -457,7 +458,204 @@ def compute_shed(cloud, margin, poses=None, wall_offsets=None, wall_angle_deg=0.
                                         # sets the wall height, or None if the
                                         # fallback (no-poses) path was used
         crit_wall=crit_wall,           # 'N'/'S'/'E'/'W', or None
+        sizing_mode='footprint_first',
     )
+
+def height_crossing_points(poses, height):
+    """For a fixed target wall height, find where each valid pose's
+    extended sightline is exactly at that height (sampled around the
+    tube's circular cross-section), for every pose whose ray actually
+    reaches that height while still moving outward (t>0). Returns an
+    (N,2) array of world (x,y) points — the horizontal position each
+    such sightline would be at when it passes through the given height,
+    i.e. where a wall built to exactly this height must not intrude."""
+    if not poses:
+        return np.zeros((0, 2))
+    N_ELL = 72
+    phi     = np.linspace(0, 2*np.pi, N_ELL, endpoint=False)
+    cos_phi = np.cos(phi); sin_phi = np.sin(phi)
+    pts = []
+    for C, tAxis, rAxis, r in poses:
+        dAxis2 = np.cross(tAxis, rAxis)
+        tz = tAxis[2]
+        if abs(tz) < 1e-9:
+            continue
+        rim_z  = r * (rAxis[2]*cos_phi + dAxis2[2]*sin_phi)
+        t_vals = (height - C[2] - rim_z) / tz
+        valid  = t_vals > 0
+        if not valid.any():
+            continue
+        rim_x = r * (rAxis[0]*cos_phi + dAxis2[0]*sin_phi)
+        rim_y = r * (rAxis[1]*cos_phi + dAxis2[1]*sin_phi)
+        x = C[0] + tAxis[0]*t_vals + rim_x
+        y = C[1] + tAxis[1]*t_vals + rim_y
+        pts.append(np.stack([x[valid], y[valid]], axis=1))
+    if not pts:
+        return np.zeros((0, 2))
+    return np.concatenate(pts, axis=0)
+
+def compute_shed_from_height(cloud, margin, poses, wall_offsets, wall_angle_deg, fixed_height):
+    """Alternate sizing mode: the wall height is a fixed, user-chosen value
+    (e.g. enough for the mount's parking position) rather than computed.
+    Wall POSITIONS are derived instead, so that at exactly this height,
+    no valid pose's sightline is obstructed. Each wall is still never
+    allowed closer than the plain mechanical-clearance footprint (margin
+    around the swept point cloud) — sky clearance can only push a wall
+    FARTHER out, never let it come in closer than physical safety allows.
+    """
+    if len(cloud) == 0:
+        return None
+    m   = float(margin)
+    ang = float(wall_angle_deg)
+    h   = float(fixed_height)
+
+    # Physical clearance floor (same basis as compute_shed's normal footprint)
+    u_phys, v_phys = to_local_xy(cloud[:,0], cloud[:,1], ang)
+    eu_phys, wu_phys = u_phys.max(), u_phys.min()
+    nv_phys, sv_phys = v_phys.max(), v_phys.min()
+
+    # Sky-clearance requirement at the fixed height
+    hpts = height_crossing_points(poses, h)
+    if len(hpts):
+        u_sky, v_sky = to_local_xy(hpts[:,0], hpts[:,1], ang)
+        eu_sky, wu_sky = u_sky.max(), u_sky.min()
+        nv_sky, sv_sky = v_sky.max(), v_sky.min()
+    else:
+        eu_sky, wu_sky, nv_sky, sv_sky = eu_phys, wu_phys, nv_phys, sv_phys
+
+    eu = max(eu_phys, eu_sky); wu = min(wu_phys, wu_sky)
+    nv = max(nv_phys, nv_sky); sv = min(sv_phys, sv_sky)
+
+    wo = wall_offsets or {}
+    # Margin applies to the mechanical-clearance requirement; the
+    # sky-clearance value is already the exact position a wall must reach
+    # to graze the limiting sightline, so it isn't margined a second time.
+    eu_w = max(eu_phys + m + float(wo.get('wall_e', 0)), eu_sky)
+    wu_w = min(wu_phys - m - float(wo.get('wall_w', 0)), wu_sky)
+    nv_w = max(nv_phys + m + float(wo.get('wall_n', 0)), nv_sky)
+    sv_w = min(sv_phys - m - float(wo.get('wall_s', 0)), sv_sky)
+
+    # Diagnostic marker: which wall (if any) got pushed out by the sky
+    # constraint beyond the margined mechanical-clearance requirement.
+    directions = [('E', eu_sky, eu_phys + m + float(wo.get('wall_e', 0)), 1),
+                  ('W', wu_sky, wu_phys - m - float(wo.get('wall_w', 0)), -1),
+                  ('N', nv_sky, nv_phys + m + float(wo.get('wall_n', 0)), 1),
+                  ('S', sv_sky, sv_phys - m - float(wo.get('wall_s', 0)), -1)]
+    best_dir, best_margin = None, 0.0
+    for name, sky_val, phys_margined_val, sign in directions:
+        pushed_by = sign * (sky_val - phys_margined_val)
+        if pushed_by > best_margin:
+            best_margin, best_dir = pushed_by, name
+
+    crit_point_world = None
+    crit_wall = None
+    if best_dir is not None and len(hpts):
+        u_sky_all, v_sky_all = to_local_xy(hpts[:,0], hpts[:,1], ang)
+        idx = {'E': np.argmax(u_sky_all), 'W': np.argmin(u_sky_all),
+               'N': np.argmax(v_sky_all), 'S': np.argmin(v_sky_all)}[best_dir]
+        crit_point_world = (hpts[idx,0], hpts[idx,1], h)
+        crit_wall = best_dir
+
+    return dict(
+        ex=eu_w, wx=wu_w, ny=nv_w, sy=sv_w,
+        hz=h,
+        ew=eu_w-wu_w, ns=nv_w-sv_w,
+        h=h,
+        eMax=eu, wMax=-wu,
+        wall_angle_deg=ang,
+        crit_point=crit_point_world,
+        crit_wall=crit_wall,
+        sizing_mode='height_first',
+    )
+
+def compute_hadec_from_altaz(alt_deg, az_deg, lat_deg):
+    """Inverse of compute_altitude/compute_azimuth: given a real sky
+    position (Alt, Az) and observer latitude, return the (HA, Dec) of
+    that point. Used to walk the horizon chart's azimuth axis and ask
+    'what pose would the mount need for this exact (az, alt)?'"""
+    alt = np.radians(alt_deg); az = np.radians(az_deg); lat = np.radians(lat_deg)
+    sin_dec = np.sin(alt)*np.sin(lat) + np.cos(alt)*np.cos(lat)*np.cos(az)
+    dec = np.arcsin(np.clip(sin_dec, -1., 1.))
+    cos_dec = np.cos(dec)
+    safe_cos_dec = np.where(np.abs(cos_dec) < 1e-6, 1e-6, cos_dec)
+    cos_ha = (np.sin(alt) - np.sin(lat)*sin_dec) / (np.cos(lat)*safe_cos_dec)
+    sin_ha = -np.sin(az)*np.cos(alt) / safe_cos_dec
+    ha = np.arctan2(sin_ha, np.clip(cos_ha, -1., 1.))
+    return np.degrees(ha), np.degrees(dec)
+
+def pose_wall_crossing_z(C, tAxis, rAxis, r, ex, wx, ny, sy, wall_angle_deg, n_ell=24):
+    """For ONE pose, extend its tube outward and find the minimum Z at
+    which it crosses whichever of the 4 (already-fixed) wall planes it
+    actually reaches going forward. Returns None if it doesn't cross any
+    wall going forward (shouldn't normally happen for a pier inside the
+    box, but guarded for robustness)."""
+    ang = wall_angle_deg
+    dAxis2 = np.cross(tAxis, rAxis)
+    phi     = np.linspace(0, 2*np.pi, n_ell, endpoint=False)
+    cos_phi = np.cos(phi); sin_phi = np.sin(phi)
+    Cu, Cv = to_local_xy(C[0], C[1], ang)
+    tu, tv = to_local_xy(tAxis[0], tAxis[1], ang)
+    ru, rv = to_local_xy(rAxis[0], rAxis[1], ang)
+    du, dv = to_local_xy(dAxis2[0], dAxis2[1], ang)
+    C_l = (Cu, Cv, C[2]); t_l = (tu, tv, tAxis[2])
+    r_l = (ru, rv, rAxis[2]); d_l = (du, dv, dAxis2[2])
+    walls = [(0, ex), (0, wx), (1, ny), (1, sy)]
+    zmin = None
+    for axis, wall_val in walls:
+        ta = t_l[axis]
+        if abs(ta) < 1e-9:
+            continue
+        rim    = r * (r_l[axis]*cos_phi + d_l[axis]*sin_phi)
+        t_vals = (wall_val - C_l[axis] - rim) / ta
+        valid  = t_vals > 0
+        if not valid.any():
+            continue
+        z_vals = C_l[2] + t_l[2]*t_vals + r*(r_l[2]*cos_phi + d_l[2]*sin_phi)
+        zc = z_vals[valid].min()
+        if zc > 0:
+            zmin = zc if zmin is None else min(zmin, zc)
+    return zmin
+
+def shed_effective_horizon_for_telescope(tel_p, pier_xy_world, lat_deg, box,
+                                         wall_height, n_az=48, n_alt=30):
+    """The ACCURATE per-telescope diagnostic: for each compass azimuth,
+    the lowest altitude at which this specific telescope can actually
+    point there without either (a) being in its own CW-up forbidden zone
+    or (b) having its real tube geometry's sightline blocked by the
+    already-fixed shed walls at wall_height. Both the direct and the
+    meridian-flipped mechanical configuration are checked (a real GEM can
+    reach most points either way), since only checking one, as an earlier
+    version of this function did, made positions that only needed a flip
+    look wrongly like they required a much higher altitude."""
+    lat = np.radians(lat_deg)
+    ex, wx, ny, sy = box['ex'], box['wx'], box['ny'], box['sy']
+    ang = box.get('wall_angle_deg', 0.0)
+    pa = tel_p['pa_len']; da = tel_p['dec_arm']; mh = tel_p['pier_h']
+    td = tel_p['tube_diam']; ml = tel_p.get('meridian_limit', 45)
+    r  = td / 2.
+
+    def pose_clears(ha_deg, dec_deg):
+        ha = np.radians(ha_deg); dec = np.radians(dec_deg)
+        if not cw_up_ok(ha, ml):
+            return False
+        _, dAxis, tAxis, rAxis = get_frame(lat, ha, dec)
+        J = junction_w(lat, pa, mh, pier_xy_world)
+        C = J + dAxis*da + dAxis*(td/2.)
+        zc = pose_wall_crossing_z(C, tAxis, rAxis, r, ex, wx, ny, sy, ang)
+        return (zc is None) or (zc >= wall_height - 1e-6)
+
+    az_grid        = np.linspace(0., 360., n_az, endpoint=False)
+    alt_candidates = np.linspace(1., 89., n_alt)
+    result_alt     = np.full(n_az, 90.0)
+    for i, az in enumerate(az_grid):
+        for alt in alt_candidates:
+            ha_d, dec_d = compute_hadec_from_altaz(alt, az, lat_deg)
+            ha_f  = ((ha_d + 360.) % 360.) - 180.   # ha_d + 180, wrapped to -180..180
+            dec_f = 180. - dec_d
+            if pose_clears(ha_d, dec_d) or pose_clears(ha_f, dec_f):
+                result_alt[i] = alt
+                break
+    return az_grid, result_alt
 
 def shed_wireframe(box):
     ex,wx = box['ex'],box['wx']; ny,sy = box['ny'],box['sy']; hz=box['hz']
@@ -491,6 +689,7 @@ class HorizonCanvas(FigureCanvas):
 
         self.horizon   = None   # reference to the HorizonProfile
         self._dragging = False
+        self._overlays = []     # list of (color, az_array, alt_array, label)
         self._ensure_editable_grid()   # 1° resolution editable grid
 
         # Connect matplotlib mouse events
@@ -582,6 +781,14 @@ class HorizonCanvas(FigureCanvas):
         self._dragging = False
         self._apply_to_horizon()
 
+    def set_overlays(self, overlays):
+        """overlays: list of (color, az_array, alt_array, label) — extra
+        read-only curves drawn on top of the editable geographic horizon,
+        e.g. one per telescope showing the shed's own walls as an
+        additional, position-specific obstruction. Pass [] to clear."""
+        self._overlays = list(overlays)
+        self._redraw()
+
     def _redraw(self):
         self.ax.clear()
         self._style_axes()
@@ -591,7 +798,17 @@ class HorizonCanvas(FigureCanvas):
                              alpha=0.35, color='#884422')
         # Horizon curve
         self.ax.plot(self._az_grid, self._alt_grid,
-                     color='#ff8844', linewidth=1.5)
+                     color='#ff8844', linewidth=1.5, label='Geographic horizon',
+                     zorder=3)
+
+        # Read-only overlay curves (e.g. per-telescope shed-wall obstruction)
+        for color, az, alt, label in self._overlays:
+            self.ax.plot(az, alt, color=color, linewidth=1.3,
+                         linestyle='--', label=label, zorder=4)
+        if self._overlays:
+            self.ax.legend(loc='upper right', fontsize=6, framealpha=0.6,
+                           facecolor='#0e0e1a', labelcolor='#cccccc',
+                           edgecolor='#333355')
 
         # Current alt readout line at dragging position (if dragging)
         self.ax.set_xlim(0, 360)
@@ -610,16 +827,25 @@ class HorizonCanvas(FigureCanvas):
 # Background worker
 # ─────────────────────────────────────────────────────────────────
 class EnvelopeWorker(QThread):
-    # Emits (dict: telescope_id -> point cloud ndarray, combined shed box)
-    finished = pyqtSignal(object, object)
+    # Emits (dict: telescope_id -> point cloud ndarray,
+    #        list of all valid poses (C,tAxis,rAxis,r) across all telescopes,
+    #        combined shed box)
+    finished = pyqtSignal(object, object, object)
 
-    def __init__(self, shed_p, telescopes, horizon):
-        """telescopes: list of (tel_id, tel_params_dict, pier_world_xy)."""
+    def __init__(self, shed_p, telescopes, horizon,
+                 sizing_mode='footprint_first', fixed_height=None):
+        """telescopes: list of (tel_id, tel_params_dict, pier_world_xy).
+        sizing_mode: 'footprint_first' (default) computes wall height from
+        the mechanical-clearance footprint; 'height_first' fixes the wall
+        height at fixed_height (mm) and computes the footprint needed for
+        full sky clearance at that height instead."""
         super().__init__()
-        self.shed_p     = dict(shed_p)
-        self.telescopes = [(tid, dict(p), tuple(pier_xy))
-                            for tid, p, pier_xy in telescopes]
-        self.horizon    = horizon
+        self.shed_p       = dict(shed_p)
+        self.telescopes   = [(tid, dict(p), tuple(pier_xy))
+                              for tid, p, pier_xy in telescopes]
+        self.horizon      = horizon
+        self.sizing_mode  = sizing_mode
+        self.fixed_height = fixed_height
 
     def run(self):
         clouds    = {}
@@ -641,8 +867,12 @@ class EnvelopeWorker(QThread):
         wo  = {k: self.shed_p.get(k, 0) for k in
                ('wall_n', 'wall_s', 'wall_e', 'wall_w')}
         ang = self.shed_p.get('wall_angle_deg', 0)
-        box = compute_shed(combined, self.shed_p['margin'], all_poses, wo, ang)
-        self.finished.emit(clouds, box)
+        if self.sizing_mode == 'height_first' and self.fixed_height:
+            box = compute_shed_from_height(combined, self.shed_p['margin'],
+                                           all_poses, wo, ang, self.fixed_height)
+        else:
+            box = compute_shed(combined, self.shed_p['margin'], all_poses, wo, ang)
+        self.finished.emit(clouds, all_poses, box)
 
 # ─────────────────────────────────────────────────────────────────
 # Labelled slider
@@ -701,6 +931,7 @@ class GEMWindow(QMainWindow):
         self.telescopes   = []                     # list of telescope dicts
         self.next_tel_id  = 1
         self.cloud_by_tel = {}                      # tel_id -> point cloud
+        self.all_poses    = []                       # all valid poses from last compute
         self.box          = None                    # combined shed box
         self.env_actors   = []
         self.worker       = None
@@ -815,6 +1046,45 @@ class GEMWindow(QMainWindow):
         for key, sl in self.sliders.items():
             sl.connect(lambda val, k=key: self._on_shed_param_change(k, val))
 
+        # ── Shed sizing mode ──────────────────────────────────────
+        gb = QGroupBox("Shed sizing mode")
+        gb.setStyleSheet(GRP_STYLE)
+        vb = QVBoxLayout(gb)
+        vb.setSpacing(3); vb.setContentsMargins(4,6,4,4)
+
+        self.sizing_mode_group = QButtonGroup(gb)
+        self.rb_footprint_first = QRadioButton("Footprint \u2192 Height (default)")
+        self.rb_height_first    = QRadioButton("Height \u2192 Footprint")
+        for rb in (self.rb_footprint_first, self.rb_height_first):
+            rb.setStyleSheet("color:#cccccc; font-size:11px;")
+        self.rb_footprint_first.setChecked(True)
+        self.sizing_mode_group.addButton(self.rb_footprint_first, 0)
+        self.sizing_mode_group.addButton(self.rb_height_first, 1)
+        vb.addWidget(self.rb_footprint_first)
+
+        self.sl_height_adjust = LabelledSlider('Adjust height (mm)', -300, 300, 0, 0, 1.0)
+        self.sl_height_adjust.connect(self._on_height_adjust_changed)
+        vb.addWidget(self.sl_height_adjust)
+
+        vb.addWidget(self.rb_height_first)
+        self.sl_fixed_height = LabelledSlider('Fixed wall height (mm)', 800, 4000, 1800, 0, 1.0)
+        self.sl_fixed_height.setEnabled(False)
+        self.sl_fixed_height.connect(self._on_fixed_height_changed)
+        vb.addWidget(self.sl_fixed_height)
+
+        hint = QLabel("Footprint \u2192 Height: size the footprint from mount "
+                      "clearance, then compute the minimum height for full sky "
+                      "clearance. Height \u2192 Footprint: fix the wall height "
+                      "yourself (e.g. enough for the parking position) and let "
+                      "the walls be pushed out as far as needed for sky "
+                      "clearance at that height. Recompute after switching.")
+        hint.setStyleSheet("color:#888888; font-size:10px;")
+        hint.setWordWrap(True)
+        vb.addWidget(hint)
+
+        self.sizing_mode_group.buttonToggled.connect(self._on_sizing_mode_changed)
+        scroll_layout.addWidget(gb)
+
         # ── Telescopes ──────────────────────────────────────────
         tel_header = QLabel("Telescopes")
         tel_header.setStyleSheet(
@@ -869,7 +1139,7 @@ class GEMWindow(QMainWindow):
             "color:#aaffaa;font-size:12px;padding:6px;"
             "background:#0a1a0a;border-radius:4px;")
         self.result_lbl.setWordWrap(True)
-        self.result_lbl.setFixedHeight(160)
+        self.result_lbl.setFixedHeight(210)
         panel_layout.addWidget(self.result_lbl)
 
         root.addWidget(panel)
@@ -1147,7 +1417,21 @@ class GEMWindow(QMainWindow):
         box = self.box
         if box:
             ang = box.get('wall_angle_deg', 0.0)
-            a = pl.add_mesh(shed_wireframe(box),color='#44ee66',line_width=2)
+            sizing_mode = box.get('sizing_mode', 'footprint_first')
+
+            if sizing_mode == 'height_first':
+                # Height is exactly the user's fixed choice already; the
+                # small +/- adjustment only applies in the other mode.
+                eff_h  = box['h']
+                adjust = 0.0
+            else:
+                # Simple manual adjustment (+/- mm) around the computed
+                # height, e.g. to shave some height off for practical reasons.
+                adjust = float(self.sl_height_adjust.value())
+                eff_h  = box['h'] + adjust
+
+            box_display = dict(box); box_display['hz'] = eff_h
+            a = pl.add_mesh(shed_wireframe(box_display),color='#44ee66',line_width=2)
             self.env_actors.append(a)
             corners_uv = [(box['ex'],box['ny']),(box['wx'],box['ny']),
                           (box['wx'],box['sy']),(box['ex'],box['sy'])]
@@ -1161,28 +1445,39 @@ class GEMWindow(QMainWindow):
             lbl_ew_x, lbl_ew_y = to_world_xy(cu, box['sy']-400, ang)
             lbl_ns_x, lbl_ns_y = to_world_xy(box['ex']+400, cv, ang)
             lbl_h_x,  lbl_h_y  = to_world_xy(box['ex']+400, box['ny'], ang)
+            h_txt = "H: {:.2f}m".format(eff_h/1000)
+            if sizing_mode == 'height_first':
+                h_txt += " (fixed)"
+            elif abs(adjust) > 1e-6:
+                h_txt += " ({:+.0f}mm)".format(adjust)
             for pt,txt in [
                 ([lbl_ew_x,lbl_ew_y,5],   "E-W: {:.2f}m".format(box['ew']/1000)),
                 ([lbl_ns_x,lbl_ns_y,5],   "N-S: {:.2f}m".format(box['ns']/1000)),
-                ([lbl_h_x,lbl_h_y,box['hz']/2], "H: {:.2f}m".format(box['h']/1000)),
+                ([lbl_h_x,lbl_h_y,eff_h/2], h_txt),
             ]:
                 a=pl.add_point_labels([np.array(pt,dtype=float)],[txt],
                                       font_size=13,text_color='#aaffaa',
                                       bold=True,show_points=False)
                 self.env_actors.append(a)
 
-            # Red marker at the exact point that sets the shed's required
-            # wall height — the tightest sky-clearance constraint across
-            # every telescope's valid poses and every wall.
+            # Red marker at the point that's driving the constraint: in the
+            # default mode, the point that sets the required wall height;
+            # in height-first mode, the point that pushed a wall's position
+            # out beyond plain mechanical clearance, for this fixed height.
             if box.get('crit_point') is not None:
                 cx, cy, cz = box['crit_point']
                 marker = pv.Sphere(radius=60., center=(cx, cy, cz))
                 a = pl.add_mesh(marker, color='#ff3333')
                 self.env_actors.append(a)
+                if sizing_mode == 'height_first':
+                    marker_txt = "Sky-clearance point ({} wall) at fixed H".format(
+                        box.get('crit_wall', '?'))
+                else:
+                    marker_txt = "Max-height point ({} wall): {:.2f}m".format(
+                        box.get('crit_wall', '?'), cz/1000)
                 a = pl.add_point_labels(
                     [np.array([cx, cy, cz], dtype=float)],
-                    ["Max-height point ({} wall): {:.2f}m".format(
-                        box.get('crit_wall', '?'), cz/1000)],
+                    [marker_txt],
                     font_size=13, text_color='#ff5555',
                     bold=True, show_points=False)
                 self.env_actors.append(a)
@@ -1234,17 +1529,41 @@ class GEMWindow(QMainWindow):
 
             surface = box['ew'] * box['ns'] / 1e6   # m²
             n_tel = len(self.telescopes)
+            mode_txt = ("Mode: fixed height \u2192 footprint" if sizing_mode == 'height_first'
+                        else "Mode: footprint \u2192 height")
             txt=("E-W width:    {:.2f} m\n"
                  "N-S depth:    {:.2f} m\n"
                  "Surface:      {:.2f} m²\n"
-                 "Clear height: {:.2f} m\n"
+                 "Clear height: {:.2f} m{}\n"
+                 "{}\n"
                  "{} telescope(s) — coloured envelopes/tubes in the 3D\n"
                  "view identify which is which; rotate the view to check\n"
                  "visually that no two overlap.").format(
-                box['ew']/1000, box['ns']/1000, surface, box['h']/1000, n_tel)
+                box['ew']/1000, box['ns']/1000, surface, eff_h/1000,
+                " ({:+.0f}mm manual)".format(adjust) if abs(adjust) > 1e-6 else "",
+                mode_txt, n_tel)
             if abs(ang) > 1e-6:
                 txt+="\nWalls rotated {:+.0f}° from true N/E".format(ang)
             self.result_lbl.setText(txt)
+
+            # Per-telescope shed-imposed horizon: the walls themselves
+            # obstruct the sky differently for each telescope depending on
+            # how close its pier is to each wall. Overlay these on the
+            # horizon chart alongside the (shared) geographic horizon.
+            # Uses the telescope's real mount kinematics (both mechanical
+            # configurations) and the actual tube ray-cast against the
+            # fixed wall box, not a crude straight-line approximation.
+            box_for_overlay = box
+            overlays = []
+            for tel in self.telescopes:
+                pier_xy = self._pier_world_xy(tel)
+                az_ov, alt_ov = shed_effective_horizon_for_telescope(
+                    tel['p'], pier_xy, self.p['lat_deg'], box_for_overlay, eff_h)
+                overlays.append((tel['color'], az_ov, alt_ov,
+                                 "T{} wall horizon".format(tel['id'])))
+            self.hz_canvas.set_overlays(overlays)
+        else:
+            self.hz_canvas.set_overlays([])
         pl.render()
 
     # ── Horizon ───────────────────────────────────────────────
@@ -1351,6 +1670,19 @@ class GEMWindow(QMainWindow):
             # rotating the shed moves every telescope's world position too.
             self._draw_mount()
 
+    def _on_height_adjust_changed(self, val):
+        self._draw_envelope()
+
+    def _on_fixed_height_changed(self, val):
+        pass  # only takes effect on next "Compute envelope" (footprint depends on it)
+
+    def _on_sizing_mode_changed(self, button, checked):
+        if not checked:
+            return
+        height_first = (button is self.rb_height_first)
+        self.sl_height_adjust.setEnabled(not height_first)
+        self.sl_fixed_height.setEnabled(height_first)
+
     def _compute_envelope(self):
         if self.worker and self.worker.isRunning(): return
         for key,sl in self.sliders.items():
@@ -1364,15 +1696,20 @@ class GEMWindow(QMainWindow):
             pier_xy = self._pier_world_xy(tel)
             tel_data.append((tel['id'], dict(tel['p']), pier_xy))
 
+        sizing_mode  = 'height_first' if self.rb_height_first.isChecked() else 'footprint_first'
+        fixed_height = self.sl_fixed_height.value() if sizing_mode == 'height_first' else None
+
         self.btn_compute.setEnabled(False)
         self.btn_compute.setText("Computing…")
         self.result_lbl.setText("Computing envelope, please wait…")
-        self.worker = EnvelopeWorker(self.p, tel_data, self.horizon)
+        self.worker = EnvelopeWorker(self.p, tel_data, self.horizon,
+                                     sizing_mode, fixed_height)
         self.worker.finished.connect(self._on_envelope_done)
         self.worker.start()
 
-    def _on_envelope_done(self, clouds_by_tel, box):
+    def _on_envelope_done(self, clouds_by_tel, poses, box):
         self.cloud_by_tel = clouds_by_tel
+        self.all_poses = poses
         self.box = box
         self._draw_envelope()
         self._draw_mount()
@@ -1578,6 +1915,32 @@ envelope calculation.</p>
       shared by all telescopes. Higher = more accurate envelope but slower computation.</td></tr>
   <tr><td><b>Dec samples</b></td><td>Number of declination steps (12–48).</td></tr>
 </table>
+
+<h2>Shed sizing mode</h2>
+<p>Two ways to size the shed, chosen with the radio buttons:</p>
+<table>
+  <tr><th>Mode</th><th>Description</th></tr>
+  <tr><td><b>Footprint → Height (default)</b></td><td>The footprint (wall
+      positions) comes from mechanical clearance around the swept point
+      cloud plus the safety margin. The wall height is then the minimum
+      needed for every valid pose, of every telescope, to have unobstructed
+      sky visibility over the walls. A small <b>Adjust height (mm)</b>
+      slider (±300mm) lets you nudge the computed height up or down for
+      practical reasons.</td></tr>
+  <tr><td><b>Height → Footprint</b></td><td>You fix the wall height yourself
+      — e.g. tall enough for the mount's parking position, or a practical
+      construction height — with the <b>Fixed wall height (mm)</b> slider.
+      The footprint is then computed instead: each wall is pushed out only
+      as far as needed so that, at exactly this height, no valid pose's
+      sightline is obstructed. A wall is never allowed closer than plain
+      mechanical clearance requires, even if the fixed height would
+      technically allow it. A taller fixed height requires a larger
+      footprint (a low-altitude sightline needs more horizontal room to
+      climb above a taller wall); a fixed height at or below the naturally
+      computed minimum needs no more room than mechanical clearance alone.</td></tr>
+</table>
+<p>Switch modes, then press <b>Compute envelope</b> again — the mode is
+read at that point, not applied retroactively to the last result.</p>
 
 <h2>Wall positions</h2>
 <p>Extra offset (mm) added to each wall beyond the computed combined envelope
