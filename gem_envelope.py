@@ -1507,6 +1507,26 @@ class GEMWindow(QMainWindow):
         footprint_layout.addWidget(self.footprint_canvas, stretch=1)
         self.view_tabs.addTab(footprint_tab, "2D Footprint")
 
+        # ── Mount / Optics tab: one block per telescope, grouped here
+        # instead of in the left panel, since these are set once and
+        # rarely touched again. ─────────────────────────────────────
+        mount_tab = QWidget()
+        mount_tab_outer = QVBoxLayout(mount_tab)
+        mount_tab_outer.setContentsMargins(0, 0, 0, 0)
+        mount_scroll = QScrollArea()
+        mount_scroll.setWidgetResizable(True)
+        mount_scroll.setFrameShape(QFrame.NoFrame)
+        mount_scroll.setStyleSheet("background:#1a1a2a; border:none;")
+        mount_scroll_content = QWidget()
+        mount_scroll_content.setStyleSheet("background:#1a1a2a;")
+        self.mount_tab_layout = QVBoxLayout(mount_scroll_content)
+        self.mount_tab_layout.setContentsMargins(8, 8, 8, 8)
+        self.mount_tab_layout.setSpacing(8)
+        self.mount_tab_layout.addStretch()
+        mount_scroll.setWidget(mount_scroll_content)
+        mount_tab_outer.addWidget(mount_scroll)
+        self.view_tabs.addTab(mount_tab, "Mount / Optics")
+
         right_layout.addWidget(self.view_tabs, stretch=1)
 
         # ── Horizon panel (below main view) ─────────────────────
@@ -1567,6 +1587,13 @@ class GEMWindow(QMainWindow):
 
     # ── Telescope block UI ───────────────────────────────────────
     def _build_telescope_block(self, tel):
+        """Position, Orientation, and the live Alt/Az status — the
+        controls actually adjusted day to day. Mount and Telescope
+        dimensions (set once, rarely touched again) live in a separate
+        block built by _build_mount_block, shown in the top-level
+        'Mount / Optics' tab instead of here, so this panel stays short
+        even with several telescopes."""
+        sliders = tel['sliders']
         color = tel['color']
         gb = QGroupBox("●  Telescope {}".format(tel['id']))
         gb.setStyleSheet("""
@@ -1591,7 +1618,6 @@ class GEMWindow(QMainWindow):
         rm_row.addWidget(btn_rm)
         vb.addLayout(rm_row)
 
-        sliders = {}
         def sub(label_txt, defs):
             lbl = QLabel(label_txt)
             lbl.setStyleSheet(
@@ -1619,6 +1645,42 @@ class GEMWindow(QMainWindow):
         vb.addWidget(alt_lbl)
         tel['alt_lbl'] = alt_lbl
 
+        return gb
+
+    def _build_mount_block(self, tel):
+        """Mount and Telescope dimensions for one telescope, shown in the
+        top-level 'Mount / Optics' tab (not the left panel). Adds its
+        sliders into the SAME tel['sliders'] dict _build_telescope_block
+        uses, so every other part of the app (compute, save/load config)
+        keeps working with one flat per-telescope slider dict regardless
+        of which panel a given control physically lives in."""
+        sliders = tel['sliders']
+        color = tel['color']
+        gb = QGroupBox("●  Telescope {} — Mount / Optics".format(tel['id']))
+        gb.setStyleSheet("""
+            QGroupBox {{
+                color:#aaaacc; font-size:12px; font-weight:bold;
+                border:2px solid {c}; border-radius:5px;
+                margin-top:8px; padding-top:6px; background:#16162a;
+            }}
+            QGroupBox::title {{ subcontrol-origin:margin; left:8px; color:{c}; }}
+        """.format(c=color))
+        gb.setMaximumWidth(420)   # match the left panel's slider width instead
+                                  # of stretching across this much wider tab
+        vb = QVBoxLayout(gb)
+        vb.setSpacing(2); vb.setContentsMargins(4,6,4,4)
+
+        def sub(label_txt, defs):
+            lbl = QLabel(label_txt)
+            lbl.setStyleSheet(
+                "color:{c}; font-size:10px; font-weight:bold; margin-top:4px;".format(c=color))
+            vb.addWidget(lbl)
+            for key,label,vmin,vmax,val,dec,scale in defs:
+                sl = LabelledSlider(label, vmin, vmax, val, dec, scale)
+                vb.addWidget(sl)
+                sliders[key] = sl
+
+        p = tel['p']
         sub("Mount", [
             ('pier_h',         'Pier height (mm)',   400,1800, p['pier_h'],         0, 1.0),
             ('pa_len',         'Polar axis (mm)',     150, 500, p['pa_len'],         0, 1.0),
@@ -1635,14 +1697,6 @@ class GEMWindow(QMainWindow):
             ('tube_diam', 'Tube diameter (mm)', 100, 700, p['tube_diam'], 0, 1.0),
             ('balance',   'Balance from front', 100,1900, p['balance'],   0, 1.0),
         ])
-
-        tel['sliders'] = sliders
-        tid = tel['id']
-        sliders['pose_ha_deg'].connect(lambda val, t=tid: self._on_pose_change(t, val))
-        sliders['pose_dec_deg'].connect(lambda val, t=tid: self._on_pose_change(t, val))
-        for key, sl in sliders.items():
-            if key not in ('pose_ha_deg','pose_dec_deg'):
-                sl.connect(lambda val, t=tid, k=key: self._on_tel_param_change(t, k, val))
 
         return gb
 
@@ -1661,11 +1715,26 @@ class GEMWindow(QMainWindow):
         p['pier_v'] = 0.0
         if init:
             p.update({k: v for k, v in init.items() if k in TELESCOPE_DEFAULTS})
-        tel = dict(id=tid, p=p, color=color, mount_meshes=[], pose_actors=[])
+        tel = dict(id=tid, p=p, color=color, mount_meshes=[], pose_actors=[], sliders={})
         gb = self._build_telescope_block(tel)
         tel['group'] = gb
+        mount_gb = self._build_mount_block(tel)
+        tel['mount_group'] = mount_gb
+
+        # Both blocks share the same tel['sliders'] dict; connect everything
+        # here, once, now that both builders have finished populating it.
+        for key, sl in tel['sliders'].items():
+            if key in ('pose_ha_deg', 'pose_dec_deg'):
+                sl.connect(lambda val, t=tid: self._on_pose_change(t, val))
+            else:
+                sl.connect(lambda val, t=tid, k=key: self._on_tel_param_change(t, k, val))
+
         self.telescopes.append(tel)
         self.tel_list_layout.addWidget(gb)
+        if hasattr(self, 'mount_tab_layout'):
+            # Keep the trailing stretch last.
+            self.mount_tab_layout.insertWidget(self.mount_tab_layout.count() - 1,
+                                               mount_gb, alignment=Qt.AlignLeft)
         self._update_alt_label(tel)
         if hasattr(self, 'vtk_widget'):
             self._init_mount_for(tel)
@@ -1674,8 +1743,23 @@ class GEMWindow(QMainWindow):
         self._renumber_telescopes()
         return tel
 
+    def _apply_telescope_style(self, tel):
+        """Border/title colour for both of a telescope's group boxes (the
+        left-panel Position/Pose block and the Mount/Optics tab block)."""
+        style = """
+            QGroupBox {{
+                color:#aaaacc; font-size:12px; font-weight:bold;
+                border:2px solid {c}; border-radius:5px;
+                margin-top:8px; padding-top:6px; background:#16162a;
+            }}
+            QGroupBox::title {{ subcontrol-origin:margin; left:8px; color:{c}; }}
+        """.format(c=tel['color'])
+        tel['group'].setStyleSheet(style)
+        if 'mount_group' in tel:
+            tel['mount_group'].setStyleSheet(style)
+
     def _renumber_telescopes(self):
-        """Both the displayed panel title AND the colour used everywhere
+        """Both the displayed panel titles AND the colour used everywhere
         (3D tube/CW, point-cloud, wall arrows, horizon overlay, sky
         marker) are now tied to on-screen POSITION, not the internal id
         (which stays stable, never recycled, only as a dict key for
@@ -1684,9 +1768,13 @@ class GEMWindow(QMainWindow):
         and its actual rendered colour out of sync with each other."""
         for i, tel in enumerate(self.telescopes):
             tel['group'].setTitle("\u25cf  Telescope {}".format(i + 1))
+            if 'mount_group' in tel:
+                tel['mount_group'].setTitle(
+                    "\u25cf  Telescope {} \u2014 Mount / Optics".format(i + 1))
             new_color = TELESCOPE_COLORS[i % len(TELESCOPE_COLORS)]
             if tel['color'] != new_color:
                 tel['color'] = new_color
+                self._apply_telescope_style(tel)
                 if hasattr(self, 'vtk_widget'):
                     self._refresh_mount_actors(tel)
         if hasattr(self, 'hz_canvas'):
@@ -1722,6 +1810,9 @@ class GEMWindow(QMainWindow):
         self.cloud_by_tel.pop(tid, None)
         tel['group'].setParent(None)
         tel['group'].deleteLater()
+        if 'mount_group' in tel:
+            tel['mount_group'].setParent(None)
+            tel['mount_group'].deleteLater()
         if hasattr(self, 'hz_canvas'):
             self._update_sky_markers()
         self._renumber_telescopes()
